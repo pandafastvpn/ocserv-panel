@@ -413,7 +413,15 @@ cat > "${DATA_DIR}/config.json" <<EOJSON
   "default_if": "$(ip route show default 2>/dev/null | awk '{print $5}' | head -1 || echo eth0)",
   "vpn_network": "${VPN_NETWORK}",
   "vpn_netmask": "${VPN_NETMASK}",
-  "tun_device": "vpns"
+  "tun_device": "vpns",
+  "acme_enabled": false,
+  "acme_domain": "",
+  "acme_email": "",
+  "acme_challenge": "standalone",
+  "acme_webroot": "",
+  "acme_renew_days": 30,
+  "acme_staging": false,
+  "acme_skip_dns_check": false
 }
 EOJSON
 info "Panel config created."
@@ -658,8 +666,8 @@ dns = 8.8.8.8
 route = default
 
 # === Per-group config ===
-# FreeRADIUS 控制组/会话策略，通过返回的 Class / Session-Timeout / Idle-Timeout 等属性下发。
-# 本地 config-per-group 在当前 ocserv 版本会与 radius supplemental config 冲突，因此不启用。
+# RADIUS 返回 Class 选择组，本地文件提供该组的限速、DNS、路由和超时策略。
+config-per-group = ${GROUP_DIR}
 
 # === Cisco compat ===
 cisco-client-compat = true
@@ -705,7 +713,8 @@ fi
 cat > /etc/systemd/system/ocserv-panel.service <<EOF
 [Unit]
 Description=ocserv-panel Web Management
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple

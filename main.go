@@ -4,17 +4,23 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"html"
 	"html/template"
 	"io"
 	"log"
+	"math/bits"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +48,21 @@ type AppConfig struct {
 	VPNNetwork    string `json:"vpn_network"`
 	VPNNetmask    string `json:"vpn_netmask"`
 	TunDevice     string `json:"tun_device"`
+
+	// ShowDefaultGroup controls whether the fixed "default[默认组]" entry is
+	// written as the first select-group line. Off = only group files appear
+	// in the client dropdown.
+	ShowDefaultGroup bool `json:"show_default_group"`
+
+	// ACME/Let's Encrypt managed certificate settings.
+	AcmeEnabled    bool   `json:"acme_enabled"`
+	AcmeDomain     string `json:"acme_domain"`
+	AcmeEmail      string `json:"acme_email"`
+	AcmeChallenge  string `json:"acme_challenge"` // "standalone" or "webroot"
+	AcmeWebroot    string `json:"acme_webroot"`
+	AcmeRenewDays  int    `json:"acme_renew_days"`
+	AcmeStaging    bool   `json:"acme_staging"`
+	AcmeSkipDNSChk bool   `json:"acme_skip_dns_check"`
 }
 
 type GroupConfig struct {
@@ -55,13 +76,25 @@ type GroupConfig struct {
 	Routes         string `json:"routes"`
 	NoRoutes       string `json:"no_routes"`
 	MaxSameClients int    `json:"max_same_clients"`
+	// CNDirect marks groups carrying the auto-managed China routing block.
+	// CNMode selects how it is applied: "exclude" pushes no-route entries
+	// (desktop/iOS only), "whitelist" pushes the complement as route
+	// entries (works on Android too).
+	CNDirect      bool   `json:"cn_direct"`
+	CNMode        string `json:"cn_mode"`
+	CNDirectCount int    `json:"cn_direct_count"`
 }
 
+const (
+	CNModeExclude   = "exclude"
+	CNModeWhitelist = "whitelist"
+)
+
 type RadiusServer struct {
-	Host         string `json:"host"`
-	Port         int    `json:"port"`
-	Secret       string `json:"secret"`
-	AcctPort     int    `json:"acct_port"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	Secret        string `json:"secret"`
+	AcctPort      int    `json:"acct_port"`
 	NasIdentifier string `json:"nas_identifier"`
 }
 
@@ -88,27 +121,27 @@ type ServerStatus struct {
 }
 
 type OcservSettings struct {
-	TcpPort             int    `json:"tcp_port"`
-	UdpPort             int    `json:"udp_port"`
-	MaxClients          int    `json:"max_clients"`
-	MaxSameClients      int    `json:"max_same_clients"`
-	VPNNetwork          string `json:"vpn_network"`
-	VPNNetmask          string `json:"vpn_netmask"`
-	DNS                 string `json:"dns"`
-	Route               string `json:"route"`
-	Device              string `json:"device"`
-	XmlConfigFile       string `json:"xml_config_file"`
-	StatsReport         int    `json:"stats_report"`
-	TunnelAllDNS        bool   `json:"tunnel_all_dns"`
-	AuthTimeout         int    `json:"auth_timeout"`
-	CookieTimeout       int    `json:"cookie_timeout"`
-	DPD                 int    `json:"dpd"`
-	MobileDPD           int    `json:"mobile_dpd"`
-	RekeyTime           int    `json:"rekey_time"`
-	SwitchToTCPTimeout   int    `json:"switch_to_tcp_timeout"`
-	Keepalive           int    `json:"keepalive"`
-	MaxBanScore         int    `json:"max_ban_score"`
-	BanResetTime        int    `json:"ban_reset_time"`
+	TcpPort            int    `json:"tcp_port"`
+	UdpPort            int    `json:"udp_port"`
+	MaxClients         int    `json:"max_clients"`
+	MaxSameClients     int    `json:"max_same_clients"`
+	VPNNetwork         string `json:"vpn_network"`
+	VPNNetmask         string `json:"vpn_netmask"`
+	DNS                string `json:"dns"`
+	Route              string `json:"route"`
+	Device             string `json:"device"`
+	XmlConfigFile      string `json:"xml_config_file"`
+	StatsReport        int    `json:"stats_report"`
+	TunnelAllDNS       bool   `json:"tunnel_all_dns"`
+	AuthTimeout        int    `json:"auth_timeout"`
+	CookieTimeout      int    `json:"cookie_timeout"`
+	DPD                int    `json:"dpd"`
+	MobileDPD          int    `json:"mobile_dpd"`
+	RekeyTime          int    `json:"rekey_time"`
+	SwitchToTCPTimeout int    `json:"switch_to_tcp_timeout"`
+	Keepalive          int    `json:"keepalive"`
+	MaxBanScore        int    `json:"max_ban_score"`
+	BanResetTime       int    `json:"ban_reset_time"`
 }
 
 // ============================================================
@@ -124,7 +157,8 @@ var (
 	tplCache  = make(map[string]*template.Template)
 )
 
-const configPath = "/opt/ocserv-panel/data/config.json"
+var configPath = "/opt/ocserv-panel/data/config.json"
+
 const templateDir = "/opt/ocserv-panel/templates"
 
 // ============================================================
@@ -169,10 +203,10 @@ func setConfig(cfg *AppConfig) {
 // ============================================================
 
 var tplFuncs = template.FuncMap{
-	"htmlattr":    func(s string) template.HTMLAttr { return template.HTMLAttr(s) },
-	"rawhtml":     func(s string) template.HTML { return template.HTML(s) },
-	"splitLines":  func(s string) []string { return strings.Split(s, "\n") },
-	"splitColon":  func(s string) []string { return strings.SplitN(s, ":", 3) },
+	"htmlattr":   func(s string) template.HTMLAttr { return template.HTMLAttr(s) },
+	"rawhtml":    func(s string) template.HTML { return template.HTML(s) },
+	"splitLines": func(s string) []string { return strings.Split(s, "\n") },
+	"splitColon": func(s string) []string { return strings.SplitN(s, ":", 3) },
 }
 
 func renderPage(w http.ResponseWriter, page string, data interface{}) {
@@ -226,6 +260,10 @@ func main() {
 		log.Fatalf("Failed to load config: %v", err)
 	}
 
+	ensureHostNetworking()
+	go startCNZoneRefresher()
+	go startAcmeRenewer()
+
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/static/", serveStatic)
@@ -238,6 +276,7 @@ func main() {
 	mux.HandleFunc("/groups", authMiddleware(handleGroups))
 	mux.HandleFunc("/groups/save", authMiddleware(handleGroupSave))
 	mux.HandleFunc("/groups/delete", authMiddleware(handleGroupDelete))
+	mux.HandleFunc("/groups/cnzone", authMiddleware(handleCNZoneUpdate))
 	mux.HandleFunc("/radius", authMiddleware(handleRadius))
 	mux.HandleFunc("/radius/save", authMiddleware(handleRadiusSave))
 	mux.HandleFunc("/radius/test", authMiddleware(handleRadiusTest))
@@ -246,6 +285,8 @@ func main() {
 	mux.HandleFunc("/sessions/json", authMiddleware(handleSessionsJSON))
 	mux.HandleFunc("/certs", authMiddleware(handleCerts))
 	mux.HandleFunc("/certs/upload", authMiddleware(handleCertUpload))
+	mux.HandleFunc("/certs/acme", authMiddleware(handleCertACME))
+	mux.HandleFunc("/certs/acme-status", authMiddleware(handleCertACMEStatus))
 	mux.HandleFunc("/monitor", authMiddleware(handleMonitor))
 	mux.HandleFunc("/monitor/json", authMiddleware(handleMonitorJSON))
 	mux.HandleFunc("/settings", authMiddleware(handleSettings))
@@ -265,6 +306,115 @@ func main() {
 
 	log.Printf("ocserv-panel 启动在 %s", addr)
 	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+// ============================================================
+// Host networking (ip_forward + NAT)
+// ============================================================
+
+// ensureHostNetworking re-applies IP forwarding and the VPN NAT rule.
+// iptables rules live in kernel memory, so a VPS reboot wipes them even
+// though sysctl.conf keeps ip_forward enabled; without MASQUERADE clients
+// can connect but reach nothing outside the server.
+// startCNZoneRefresher refreshes the China zone list weekly and syncs all
+// CN-enabled groups. The first refresh happens shortly after startup unless
+// a fresh cache already exists.
+func startCNZoneRefresher() {
+	needInitial := true
+	if st, err := os.Stat(cnZonePath()); err == nil {
+		needInitial = time.Since(st.ModTime()) > 7*24*time.Hour
+	}
+	if needInitial {
+		time.Sleep(30 * time.Second)
+		if n, err := downloadCNZone(); err != nil {
+			log.Printf("CN zone refresh: %v", err)
+		} else {
+			log.Printf("CN zone refreshed: %d routes", n)
+			syncCNDirect()
+		}
+	}
+	ticker := time.NewTicker(7 * 24 * time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+		if n, err := downloadCNZone(); err != nil {
+			log.Printf("CN zone refresh: %v", err)
+		} else {
+			log.Printf("CN zone refreshed: %d routes", n)
+			syncCNDirect()
+		}
+	}
+}
+
+func ensureHostNetworking() {
+	cfg := getConfig()
+
+	exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run()
+
+	vpnCIDR := vpnCIDR(cfg)
+	if vpnCIDR == "" {
+		log.Printf("ensureHostNetworking: 无效的 vpn_network %q，跳过 NAT 配置", cfg.VPNNetwork)
+		return
+	}
+
+	outIF := defaultInterface()
+	if outIF == "" {
+		outIF = strings.TrimSpace(cfg.DefaultIF)
+	}
+	if outIF == "" {
+		log.Printf("ensureHostNetworking: 未找到默认出口网卡，跳过 NAT 配置")
+		return
+	}
+
+	// Idempotent: -C checks for an existing rule, -A only runs when missing.
+	check := exec.Command("iptables", "-t", "nat", "-C", "POSTROUTING", "-s", vpnCIDR, "-o", outIF, "-j", "MASQUERADE")
+	if err := check.Run(); err == nil {
+		return
+	}
+	add := exec.Command("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", vpnCIDR, "-o", outIF, "-j", "MASQUERADE")
+	if output, err := add.CombinedOutput(); err != nil {
+		log.Printf("ensureHostNetworking: 添加 NAT 规则失败: %v: %s", err, strings.TrimSpace(string(output)))
+		return
+	}
+	log.Printf("ensureHostNetworking: 已恢复 NAT 规则 (%s -> %s)", vpnCIDR, outIF)
+}
+
+// vpnCIDR converts vpn_network/vpn_netmask into a CIDR string, accepting
+// either 10.0.0.0 + 255.255.255.0 or a bare 10.0.0.0/24.
+func vpnCIDR(cfg *AppConfig) string {
+	network := strings.TrimSpace(cfg.VPNNetwork)
+	if network == "" {
+		return ""
+	}
+	if _, _, err := net.ParseCIDR(network); err == nil {
+		return network
+	}
+	mask := strings.TrimSpace(cfg.VPNNetmask)
+	ip := net.ParseIP(network)
+	if ip == nil || (mask != "" && net.ParseIP(mask) == nil) {
+		return ""
+	}
+	if mask == "" {
+		return network + "/24"
+	}
+	size, _ := net.IPMask(net.ParseIP(mask).To4()).Size()
+	if size == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s/%d", network, size)
+}
+
+func defaultInterface() string {
+	output, err := exec.Command("ip", "route", "show", "default").Output()
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(output))
+	for i, f := range fields {
+		if f == "dev" && i+1 < len(fields) {
+			return fields[i+1]
+		}
+	}
+	return ""
 }
 
 // ============================================================
@@ -405,27 +555,27 @@ func handleOcservSave(w http.ResponseWriter, r *http.Request) {
 	}
 	r.ParseForm()
 	settings := OcservSettings{
-		TcpPort:           atoiDefault(r.FormValue("tcp_port"), 443),
-		UdpPort:           atoiDefault(r.FormValue("udp_port"), 443),
-		MaxClients:        atoiDefault(r.FormValue("max_clients"), 1024),
-		MaxSameClients:    atoiDefault(r.FormValue("max_same_clients"), 2),
-		VPNNetwork:        r.FormValue("vpn_network"),
-		VPNNetmask:        r.FormValue("vpn_netmask"),
-		DNS:               r.FormValue("dns"),
+		TcpPort:            atoiDefault(r.FormValue("tcp_port"), 443),
+		UdpPort:            atoiDefault(r.FormValue("udp_port"), 443),
+		MaxClients:         atoiDefault(r.FormValue("max_clients"), 1024),
+		MaxSameClients:     atoiDefault(r.FormValue("max_same_clients"), 2),
+		VPNNetwork:         r.FormValue("vpn_network"),
+		VPNNetmask:         r.FormValue("vpn_netmask"),
+		DNS:                r.FormValue("dns"),
 		Route:              r.FormValue("route"),
-		Device:           r.FormValue("device"),
-		XmlConfigFile:    strings.TrimSpace(r.FormValue("xml_config_file")),
-		StatsReport:      atoiDefault(r.FormValue("stats_report"), 300),
-		TunnelAllDNS:      r.FormValue("tunnel_all_dns") == "on",
-		AuthTimeout:       atoiDefault(r.FormValue("auth_timeout"), 240),
-		CookieTimeout:     atoiDefault(r.FormValue("cookie_timeout"), 60),
-		DPD:               atoiDefault(r.FormValue("dpd"), 60),
-		MobileDPD:         atoiDefault(r.FormValue("mobile_dpd"), 180),
-		RekeyTime:         atoiDefault(r.FormValue("rekey_time"), 172800),
+		Device:             r.FormValue("device"),
+		XmlConfigFile:      strings.TrimSpace(r.FormValue("xml_config_file")),
+		StatsReport:        atoiDefault(r.FormValue("stats_report"), 300),
+		TunnelAllDNS:       r.FormValue("tunnel_all_dns") == "on",
+		AuthTimeout:        atoiDefault(r.FormValue("auth_timeout"), 240),
+		CookieTimeout:      atoiDefault(r.FormValue("cookie_timeout"), 60),
+		DPD:                atoiDefault(r.FormValue("dpd"), 60),
+		MobileDPD:          atoiDefault(r.FormValue("mobile_dpd"), 180),
+		RekeyTime:          atoiDefault(r.FormValue("rekey_time"), 172800),
 		SwitchToTCPTimeout: atoiDefault(r.FormValue("switch_to_tcp_timeout"), 25),
-		Keepalive:         atoiDefault(r.FormValue("keepalive"), 32400),
-		MaxBanScore:       atoiDefault(r.FormValue("max_ban_score"), 80),
-		BanResetTime:      atoiDefault(r.FormValue("ban_reset_time"), 1200),
+		Keepalive:          atoiDefault(r.FormValue("keepalive"), 32400),
+		MaxBanScore:        atoiDefault(r.FormValue("max_ban_score"), 80),
+		BanResetTime:       atoiDefault(r.FormValue("ban_reset_time"), 1200),
 	}
 	writeOcservSettings(settings)
 
@@ -451,33 +601,37 @@ func readOcservSettings() OcservSettings {
 	data, _ := os.ReadFile(cfg.OcservConf)
 	content := string(data)
 	return OcservSettings{
-		TcpPort:           getIntFromConfig(content, "tcp-port", 443),
-		UdpPort:           getIntFromConfig(content, "udp-port", 443),
-		MaxClients:        getIntFromConfig(content, "max-clients", 1024),
-		MaxSameClients:    getIntFromConfig(content, "max-same-clients", 2),
-		VPNNetwork:        getStrFromConfig(content, "ipv4-network", "10.0.0.0"),
-		VPNNetmask:        getStrFromConfig(content, "ipv4-netmask", "255.255.255.0"),
-		DNS:               getStrFromConfig(content, "dns", "8.8.8.8"),
-		Route:             getStrFromConfig(content, "route", "default"),
-		Device:            getStrFromConfig(content, "device", "vpns"),
-		XmlConfigFile:     getStrFromConfig(content, "user-profile", ""),
-		StatsReport:       getIntFromConfig(content, "stats-report-time", 300),
-		TunnelAllDNS:      strings.Contains(content, "tunnel-all-dns = true"),
-		AuthTimeout:       getIntFromConfig(content, "auth-timeout", 240),
-		CookieTimeout:     getIntFromConfig(content, "cookie-timeout", 60),
-		DPD:               getIntFromConfig(content, "dpd", 60),
-		MobileDPD:         getIntFromConfig(content, "mobile-dpd", 180),
-		RekeyTime:         getIntFromConfig(content, "rekey-time", 172800),
+		TcpPort:            getIntFromConfig(content, "tcp-port", 443),
+		UdpPort:            getIntFromConfig(content, "udp-port", 443),
+		MaxClients:         getIntFromConfig(content, "max-clients", 1024),
+		MaxSameClients:     getIntFromConfig(content, "max-same-clients", 2),
+		VPNNetwork:         getStrFromConfig(content, "ipv4-network", "10.0.0.0"),
+		VPNNetmask:         getStrFromConfig(content, "ipv4-netmask", "255.255.255.0"),
+		DNS:                getStrFromConfig(content, "dns", "8.8.8.8"),
+		Route:              getStrFromConfig(content, "route", "default"),
+		Device:             getStrFromConfig(content, "device", "vpns"),
+		XmlConfigFile:      getStrFromConfig(content, "user-profile", ""),
+		StatsReport:        getIntFromConfig(content, "stats-report-time", 300),
+		TunnelAllDNS:       strings.Contains(content, "tunnel-all-dns = true"),
+		AuthTimeout:        getIntFromConfig(content, "auth-timeout", 240),
+		CookieTimeout:      getIntFromConfig(content, "cookie-timeout", 60),
+		DPD:                getIntFromConfig(content, "dpd", 60),
+		MobileDPD:          getIntFromConfig(content, "mobile-dpd", 180),
+		RekeyTime:          getIntFromConfig(content, "rekey-time", 172800),
 		SwitchToTCPTimeout: getIntFromConfig(content, "switch-to-tcp-timeout", 25),
-		Keepalive:         getIntFromConfig(content, "keepalive", 32400),
-		MaxBanScore:       getIntFromConfig(content, "max-ban-score", 80),
-		BanResetTime:      getIntFromConfig(content, "ban-reset-time", 1200),
+		Keepalive:          getIntFromConfig(content, "keepalive", 32400),
+		MaxBanScore:        getIntFromConfig(content, "max-ban-score", 80),
+		BanResetTime:       getIntFromConfig(content, "ban-reset-time", 1200),
 	}
 }
 
 func writeOcservSettings(s OcservSettings) {
 	cfg := getConfig()
-	authMethod := fmt.Sprintf("radius[config=%s,groupconfig=true,nas-identifier=%s]", cfg.RadiusConf, cfg.NasIdentifier)
+	// No groupconfig=true: with it, ocserv switches supplemental config to
+	// 'radius' and ignores (or refuses to start with) local config-per-group
+	// files. Without it, RADIUS Class only selects the group and the local
+	// group file (rate limits, DNS, routes) still applies.
+	authMethod := fmt.Sprintf("radius[config=%s,nas-identifier=%s]", cfg.RadiusConf, cfg.NasIdentifier)
 	if cfg.AuthMode == "local" {
 		authMethod = fmt.Sprintf("plain[passwd=%s]", localPasswdPath(cfg))
 	}
@@ -489,13 +643,9 @@ func writeOcservSettings(s OcservSettings) {
 	if routeValue == "" {
 		routeValue = "default"
 	}
-	// config-per-group only works when supplemental config is 'file'. With RADIUS
-	// groupconfig=true this is forbidden; per-user/group policy is read from the
-	// RADIUS reply instead, so the local group files only apply in local mode.
-	groupConfig := ""
-	if cfg.AuthMode == "local" {
-		groupConfig = fmt.Sprintf("config-per-group = %s", cfg.GroupDir)
-	}
+	// Local group files apply in both modes: RADIUS Class picks the group,
+	// config-per-group supplies its policy.
+	groupConfig := fmt.Sprintf("config-per-group = %s", cfg.GroupDir)
 	profileConfig := ""
 	if s.XmlConfigFile != "" {
 		profileConfig = fmt.Sprintf("user-profile = %s", s.XmlConfigFile)
@@ -580,11 +730,6 @@ server-stats-reset-time = 604800
 
 	content = strings.ReplaceAll(content, "display-name =", "# display-name =")
 
-	// Ensure default group config exists
-	defaultGroupPath := filepath.Join(cfg.GroupDir, "default")
-	if !fileExists(defaultGroupPath) {
-		os.WriteFile(defaultGroupPath, []byte("# Default group\n"), 0644)
-	}
 	_ = os.WriteFile(cfg.OcservConf, []byte(content), 0644)
 	updateSelectGroup()
 }
@@ -596,12 +741,67 @@ server-stats-reset-time = 604800
 func handleGroups(w http.ResponseWriter, r *http.Request) {
 	cfg := getConfig()
 	groups := listGroups(cfg.GroupDir)
+
+	// ?edit=<name> preloads a group into the form below the table.
+	var edit *GroupConfig
+	editName := r.URL.Query().Get("edit")
+	if editName != "" {
+		if !isValidName(editName) {
+			http.Error(w, "Invalid group name", http.StatusBadRequest)
+			return
+		}
+		for i := range groups {
+			if groups[i].Name == editName {
+				edit = &groups[i]
+				break
+			}
+		}
+		if edit == nil {
+			http.Redirect(w, r, "/groups", http.StatusSeeOther)
+			return
+		}
+	}
+
 	data := map[string]interface{}{
-		"Active":   "groups",
-		"Groups":   groups,
-		"AuthMode": cfg.AuthMode,
+		"Active":       "groups",
+		"Groups":       groups,
+		"AuthMode":     cfg.AuthMode,
+		"Edit":         edit,
+		"CNCached":     cnZoneCIDRs() != nil,
+		"CNCount":      len(cnZoneCIDRs()),
+		"CNInfoSource": cnZoneSource,
 	}
 	renderPage(w, "groups.html", data)
+}
+
+func cnZoneSource() string {
+	data, err := os.ReadFile(cnZonePath())
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "# China IPv4 aggregated zone, fetched ") {
+			return strings.TrimPrefix(line, "# China IPv4 aggregated zone, fetched ")
+		}
+	}
+	return ""
+}
+
+func handleCNZoneUpdate(w http.ResponseWriter, r *http.Request) {
+	n, err := downloadCNZone()
+	if err != nil {
+		http.Error(w, "下载中国路由列表失败: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	syncCNDirect()
+	renderPage(w, "groups.html", map[string]interface{}{
+		"Active":   "groups",
+		"Groups":   listGroups(getConfig().GroupDir),
+		"AuthMode": getConfig().AuthMode,
+		"CNMsg":    fmt.Sprintf("已更新中国路由列表（%d 条），已同步到所有启用国内直连的组", n),
+		"CNCached": true,
+		"CNCount":  n,
+	})
 }
 
 func handleGroupSave(w http.ResponseWriter, r *http.Request) {
@@ -615,49 +815,28 @@ func handleGroupSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid group name", http.StatusBadRequest)
 		return
 	}
+	// Editing an existing group must not silently rename it: user-to-group
+	// membership lives in ocpasswd / RADIUS Class attributes and would break.
+	if orig := r.FormValue("orig_name"); orig != "" && orig != name {
+		http.Error(w, "不支持重命名用户组，请删除后重建", http.StatusBadRequest)
+		return
+	}
+	mode := r.FormValue("cn_mode")
+	if mode != "" && mode != CNModeExclude && mode != CNModeWhitelist {
+		http.Error(w, "无效的分流模式", http.StatusBadRequest)
+		return
+	}
+	if mode != "" && cnZoneCIDRs() == nil {
+		http.Error(w, "中国路由列表尚未下载或无效，请先在用户组页面点击“立即更新”", http.StatusBadRequest)
+		return
+	}
 	cfg := getConfig()
 	groupPath := filepath.Join(cfg.GroupDir, name)
-	var lines []string
-	displayName := strings.TrimSpace(r.FormValue("display_name"))
-	if displayName != "" {
-		// Metadata is kept in a comment so ocserv does not parse it as an option.
-		lines = append(lines, fmt.Sprintf("# display-name = %s", displayName))
+	content, err := buildGroupFileContent(name, r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
-	rx := atoiDefault(r.FormValue("rx_data_per_sec"), 0)
-	tx := atoiDefault(r.FormValue("tx_data_per_sec"), 0)
-	st := atoiDefault(r.FormValue("session_timeout"), 0)
-	it := atoiDefault(r.FormValue("idle_timeout"), 0)
-	dns := r.FormValue("dns")
-	routes := r.FormValue("routes")
-	noRoutes := r.FormValue("no_routes")
-	msc := atoiDefault(r.FormValue("max_same_clients"), 0)
-	if rx > 0 {
-		lines = append(lines, fmt.Sprintf("rx-data-per-sec = %d", rx))
-	}
-	if tx > 0 {
-		lines = append(lines, fmt.Sprintf("tx-data-per-sec = %d", tx))
-	}
-	if st > 0 {
-		lines = append(lines, fmt.Sprintf("session-timeout = %d", st))
-	}
-	if it > 0 {
-		lines = append(lines, fmt.Sprintf("idle-timeout = %d", it))
-	}
-	if dns != "" {
-		for _, d := range strings.Fields(dns) {
-			lines = append(lines, fmt.Sprintf("dns = %s", d))
-		}
-	}
-	for _, route := range strings.Fields(routes) {
-		lines = append(lines, fmt.Sprintf("route = %s", route))
-	}
-	for _, route := range strings.Fields(noRoutes) {
-		lines = append(lines, fmt.Sprintf("no-route = %s", route))
-	}
-	if msc > 0 {
-		lines = append(lines, fmt.Sprintf("max-same-clients = %d", msc))
-	}
-	content := fmt.Sprintf("# Group: %s\n# Generated: %s\n%s\n", name, time.Now().Format("2006-01-02 15:04:05"), strings.Join(lines, "\n"))
 	_ = os.WriteFile(groupPath, []byte(content), 0644)
 	updateSelectGroup()
 	http.Redirect(w, r, "/groups", http.StatusSeeOther)
@@ -711,6 +890,31 @@ func parseGroupConfig(name, content string) GroupConfig {
 	g.IdleTimeout = getIntFromConfig(content, "idle-timeout", 0)
 	g.DNS = getStrFromConfig(content, "dns", "")
 	g.MaxSameClients = getIntFromConfig(content, "max-same-clients", 0)
+	// Managed CN block: counted for display, stripped before parsing so it
+	// neither floods the edit form's fields nor mixes with manual entries
+	// (regardless of where hand-added lines sit in the file).
+	if begin := byteOffsetOfLine(content, cnBlockBegin); begin >= 0 {
+		g.CNDirect = true
+		g.CNMode = CNModeExclude
+		after := content[begin+len(cnBlockBegin):]
+		block := after
+		rest := ""
+		if endOff := byteOffsetOfLine(after, cnBlockEnd); endOff >= 0 {
+			block = after[:endOff]
+			rest = after[endOff+len(cnBlockEnd):]
+		}
+		for _, line := range strings.Split(block, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if m := cnModeLineRe.FindStringSubmatch(trimmed); m != nil {
+				g.CNMode = m[1]
+				continue
+			}
+			if strings.HasPrefix(trimmed, "no-route =") || strings.HasPrefix(trimmed, "route =") {
+				g.CNDirectCount++
+			}
+		}
+		content = content[:begin] + rest
+	}
 	routeRe := regexp.MustCompile(`(?m)^route\s*=\s*(.+)$`)
 	noRouteRe := regexp.MustCompile(`(?m)^no-route\s*=\s*(.+)$`)
 	var routes, noRoutes []string
@@ -723,6 +927,443 @@ func parseGroupConfig(name, content string) GroupConfig {
 	g.Routes = strings.Join(routes, " ")
 	g.NoRoutes = strings.Join(noRoutes, " ")
 	return g
+}
+
+const cnBlockBegin = "# cn-direct begin (managed by ocserv-panel)"
+const cnBlockEnd = "# cn-direct end"
+
+// The managed block starts with a mode marker so the panel can tell the two
+// routing strategies apart when regenerating it.
+var cnModeLineRe = regexp.MustCompile(`^#\s*cn-mode\s*=\s*(exclude|whitelist)$`)
+
+func cnZonePath() string { return "/etc/ocserv/cn-aggregated.zone" }
+
+// ipRange is an inclusive IPv4 interval [start, end].
+type ipRange struct{ start, end uint32 }
+
+func cidrToRange(cidr string) (ipRange, bool) {
+	_, ipnet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return ipRange{}, false
+	}
+	if ipnet.IP.To4() == nil {
+		return ipRange{}, false
+	}
+	start := binary.BigEndian.Uint32(ipnet.IP.To4())
+	ones, _ := ipnet.Mask.Size()
+	end := start
+	if ones < 32 {
+		end = start | (0xFFFFFFFF >> uint(ones))
+	}
+	return ipRange{start, end}, true
+}
+
+func uint32ToIP(v uint32) string {
+	return net.IP{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}.String()
+}
+
+func mergeIPRanges(rs []ipRange) []ipRange {
+	var out []ipRange
+	for _, r := range rs {
+		if n := len(out); n > 0 && uint64(r.start) <= uint64(out[n-1].end)+1 {
+			if r.end > out[n-1].end {
+				out[n-1].end = r.end
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// complementRanges returns the free space in [0, 2^32-1] outside cuts.
+// cuts must be sorted and non-overlapping.
+func complementRanges(cuts []ipRange) []ipRange {
+	var out []ipRange
+	cur := uint64(0)
+	for _, c := range cuts {
+		if uint64(c.start) > cur {
+			out = append(out, ipRange{uint32(cur), uint32(c.start - 1)})
+		}
+		if uint64(c.end)+1 > cur {
+			cur = uint64(c.end) + 1
+		}
+	}
+	if cur <= 0xFFFFFFFF {
+		out = append(out, ipRange{uint32(cur), 0xFFFFFFFF})
+	}
+	return out
+}
+
+func rangesToCIDRs(rs []ipRange) []string {
+	var out []string
+	for _, r := range rs {
+		s := uint64(r.start)
+		for s <= uint64(r.end) {
+			tz := 32
+			if s != 0 {
+				tz = bits.TrailingZeros64(s)
+			}
+			size := uint64(1) << uint(tz)
+			avail := uint64(r.end) - s + 1
+			for size > avail {
+				size >>= 1
+			}
+			prefix := 32 - int(bits.Len64(size)-1)
+			out = append(out, fmt.Sprintf("%s/%d", uint32ToIP(uint32(s)), prefix))
+			s += size
+		}
+	}
+	return out
+}
+
+// Ranges that must stay outside the whitelist: local, private, CGNAT,
+// multicast and reserved space. Tunneling them would break LAN access and
+// carrier-grade NAT clients.
+var cnReservedCIDRs = []string{
+	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+	"169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+	"192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+	"203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+}
+
+// Whitelist compaction: official AnyConnect clients parse the CSTP config
+// headers with a small buffer and SILENTLY DROP everything beyond it
+// (observed on Android: only the first ~200 routes / ~7KB survive). The full
+// complement of the CN zone is ~12000 CIDRs, so it must be compacted:
+// largest blocks first, until the byte budget is exhausted. The dropped tail
+// is small APNIC-area fragments whose traffic simply goes direct (same as
+// the old exclude-mode behavior).
+const (
+	whitelistHeaderPrefix = "X-CSTP-Split-Include: "
+	maxWhitelistBytes     = 6500
+	maxWhitelistRoutes    = 220
+)
+
+func compactWhitelistCIDRs(full []string) []string {
+	type cand struct {
+		cidr  string
+		start uint32
+		pref  int
+		bytes int
+	}
+	entries := make([]cand, 0, len(full))
+	for _, c := range full {
+		pref := 32
+		if i := strings.LastIndexByte(c, '/'); i >= 0 {
+			if v, err := strconv.Atoi(c[i+1:]); err == nil {
+				pref = v
+			}
+		}
+		r, _ := cidrToRange(c)
+		entries = append(entries, cand{c, r.start, pref, len(whitelistHeaderPrefix) + len(c) + 2})
+	}
+	// Largest blocks first so the coarsest coverage survives the budget.
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].pref != entries[j].pref {
+			return entries[i].pref < entries[j].pref
+		}
+		return entries[i].start < entries[j].start
+	})
+	out := make([]string, 0, maxWhitelistRoutes)
+	var used int
+	for _, e := range entries {
+		if len(out) >= maxWhitelistRoutes || used+e.bytes > maxWhitelistBytes {
+			break
+		}
+		used += e.bytes
+		out = append(out, e.cidr)
+	}
+	if n := len(full); n > len(out) {
+		log.Printf("whitelist compacted: kept %d of %d CIDRs (%d bytes of CSTP config headers)", len(out), n, used)
+	}
+	return out
+}
+
+// cnWhitelistCIDRs builds the "everything except China" route list used by
+// whitelist-mode groups: the complement of the CN zone in the whole IPv4
+// space, minus local/private/reserved ranges and the VPN pool itself.
+func cnWhitelistCIDRs() ([]string, error) {
+	zone := cnZoneCIDRs()
+	if len(zone) == 0 {
+		return nil, fmt.Errorf("中国路由列表尚未下载或无效")
+	}
+	cuts := make([]ipRange, 0, len(zone)+len(cnReservedCIDRs)+1)
+	for _, cidr := range zone {
+		if r, ok := cidrToRange(cidr); ok {
+			cuts = append(cuts, r)
+		}
+	}
+	for _, cidr := range cnReservedCIDRs {
+		if r, ok := cidrToRange(cidr); ok {
+			cuts = append(cuts, r)
+		}
+	}
+	if cidr := vpnCIDR(getConfig()); cidr != "" {
+		if r, ok := cidrToRange(cidr); ok {
+			cuts = append(cuts, r)
+		}
+	}
+	sort.Slice(cuts, func(i, j int) bool { return cuts[i].start < cuts[j].start })
+	merged := mergeIPRanges(cuts)
+	free := complementRanges(merged)
+	full := rangesToCIDRs(free)
+	if len(full) == 0 {
+		return nil, fmt.Errorf("白名单计算结果为空")
+	}
+	return compactWhitelistCIDRs(full), nil
+}
+
+// downloadCNZone fetches the aggregated China IPv4 list with validation and a
+// fallback mirror, keeping the previous cache untouched on any failure.
+func downloadCNZone() (int, error) {
+	sources := []string{
+		"https://www.ipdeny.com/ipblocks/data/aggregated/cn-aggregated.zone",
+		"https://cdn.jsdelivr.net/gh/zengfr/rgn@main/cn-aggregated.zone",
+	}
+	client := &http.Client{Timeout: 60 * time.Second}
+	var lastErr error
+	for _, url := range sources {
+		resp, err := client.Get(url)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != 200 {
+			lastErr = fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
+			continue
+		}
+		cidrs, err := validateCIDRList(string(body))
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", url, err)
+			continue
+		}
+		if len(cidrs) < 4000 {
+			lastErr = fmt.Errorf("%s: suspiciously small list (%d entries), keeping cache", url, len(cidrs))
+			continue
+		}
+		var buf bytes.Buffer
+		buf.WriteString("# China IPv4 aggregated zone, fetched " + time.Now().Format("2006-01-02 15:04:05") + "\n")
+		buf.WriteString(strings.Join(cidrs, "\n"))
+		buf.WriteString("\n")
+		if err := os.WriteFile(cnZonePath(), buf.Bytes(), 0644); err != nil {
+			return 0, err
+		}
+		return len(cidrs), nil
+	}
+	return 0, lastErr
+}
+
+func validateCIDRList(content string) ([]string, error) {
+	var out []string
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(line); err != nil {
+			return nil, fmt.Errorf("invalid CIDR line %q", line)
+		}
+		out = append(out, line)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("empty list")
+	}
+	return out, nil
+}
+
+// cnZoneCIDRs returns the cached China list; nil when there is none.
+func cnZoneCIDRs() []string {
+	data, err := os.ReadFile(cnZonePath())
+	if err != nil {
+		return nil
+	}
+	cidrs, err := validateCIDRList(string(data))
+	if err != nil {
+		return nil
+	}
+	return cidrs
+}
+
+// managedCNCIDRs returns the entry list for the given routing mode; nil means
+// the mode cannot be applied right now.
+func managedCNCIDRs(mode string) ([]string, error) {
+	if mode == CNModeWhitelist {
+		return cnWhitelistCIDRs()
+	}
+	if mode == CNModeExclude {
+		cidrs := cnZoneCIDRs()
+		if cidrs == nil {
+			return nil, fmt.Errorf("中国路由列表尚未下载或无效")
+		}
+		return cidrs, nil
+	}
+	return nil, nil
+}
+
+// syncCNDirect rewrites the managed routing block of every CN-enabled group
+// from the current zone cache, honoring each group's routing mode. Called
+// after each zone refresh.
+func syncCNDirect() {
+	zone := cnZoneCIDRs()
+	if zone == nil {
+		return
+	}
+	var whitelist []string
+	wlReady := false
+	entries, err := os.ReadDir(getConfig().GroupDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		path := filepath.Join(getConfig().GroupDir, entry.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		g := parseGroupConfig(entry.Name(), string(data))
+		if !g.CNDirect {
+			continue
+		}
+		var cidrs []string
+		if g.CNMode == CNModeWhitelist {
+			if !wlReady {
+				whitelist, err = cnWhitelistCIDRs()
+				wlReady = true
+				if err != nil {
+					log.Printf("syncCNDirect: whitelist build failed: %v", err)
+				}
+			}
+			if whitelist == nil {
+				continue
+			}
+			cidrs = whitelist
+		} else {
+			cidrs = zone
+		}
+		updated := writeCNBlock(string(data), g.CNMode, cidrs)
+		if updated != string(data) {
+			if err := os.WriteFile(path, []byte(updated), 0644); err != nil {
+				log.Printf("syncCNDirect: cannot update %s: %v", path, err)
+			} else {
+				log.Printf("syncCNDirect: updated %s block in %s (%d routes)", g.CNMode, entry.Name(), len(cidrs))
+			}
+		}
+	}
+}
+
+// writeCNBlock replaces (or appends) the managed CN routing block in a group
+// file, preserving everything outside the markers. In exclude mode the block
+// holds no-route entries; in whitelist mode it holds route entries.
+func writeCNBlock(content string, mode string, cidrs []string) string {
+	begin := byteOffsetOfLine(content, cnBlockBegin)
+	var head, tail string
+	if begin >= 0 {
+		// Malformed file (begin without end): drop from begin to EOF so the
+		// rewritten block stays the only managed section.
+		head = content[:begin]
+		rest := content[begin+len(cnBlockBegin):]
+		if e := byteOffsetOfLine(rest, cnBlockEnd); e >= 0 {
+			tail = strings.TrimLeft(strings.TrimPrefix(rest[e:], cnBlockEnd), "\r")
+			tail = strings.TrimPrefix(tail, "\n")
+		}
+	} else {
+		if content != "" && !strings.HasSuffix(content, "\n") {
+			content += "\n"
+		}
+		head = content
+	}
+	prefix := "no-route = "
+	if mode == CNModeWhitelist {
+		prefix = "route = "
+	}
+	var buf strings.Builder
+	buf.WriteString(head)
+	buf.WriteString(cnBlockBegin + "\n")
+	buf.WriteString(fmt.Sprintf("# cn-mode = %s\n", mode))
+	for _, c := range cidrs {
+		buf.WriteString(prefix + c + "\n")
+	}
+	buf.WriteString(cnBlockEnd + "\n")
+	buf.WriteString(tail)
+	return buf.String()
+}
+
+// byteOffsetOfLine returns the byte offset where the given (trimmed) line
+// starts, or -1 if absent.
+func byteOffsetOfLine(content, line string) int {
+	offset := 0
+	for _, l := range strings.Split(content, "\n") {
+		if strings.TrimSpace(l) == line {
+			return offset
+		}
+		offset += len(l) + 1
+	}
+	return -1
+}
+
+// buildGroupFileContent assembles a group file from form fields plus the
+// managed CN routing block when enabled.
+func buildGroupFileContent(name string, r *http.Request) (string, error) {
+	var lines []string
+	displayName := strings.TrimSpace(r.FormValue("display_name"))
+	if displayName != "" {
+		// Metadata is kept in a comment so ocserv does not parse it as an option.
+		lines = append(lines, fmt.Sprintf("# display-name = %s", displayName))
+	}
+	rx := atoiDefault(r.FormValue("rx_data_per_sec"), 0)
+	tx := atoiDefault(r.FormValue("tx_data_per_sec"), 0)
+	st := atoiDefault(r.FormValue("session_timeout"), 0)
+	it := atoiDefault(r.FormValue("idle_timeout"), 0)
+	dns := r.FormValue("dns")
+	routes := r.FormValue("routes")
+	noRoutes := r.FormValue("no_routes")
+	msc := atoiDefault(r.FormValue("max_same_clients"), 0)
+	if rx > 0 {
+		lines = append(lines, fmt.Sprintf("rx-data-per-sec = %d", rx))
+	}
+	if tx > 0 {
+		lines = append(lines, fmt.Sprintf("tx-data-per-sec = %d", tx))
+	}
+	if st > 0 {
+		lines = append(lines, fmt.Sprintf("session-timeout = %d", st))
+	}
+	if it > 0 {
+		lines = append(lines, fmt.Sprintf("idle-timeout = %d", it))
+	}
+	if dns != "" {
+		for _, d := range strings.Fields(dns) {
+			lines = append(lines, fmt.Sprintf("dns = %s", d))
+		}
+	}
+	for _, route := range strings.Fields(routes) {
+		lines = append(lines, fmt.Sprintf("route = %s", route))
+	}
+	for _, route := range strings.Fields(noRoutes) {
+		lines = append(lines, fmt.Sprintf("no-route = %s", route))
+	}
+	if msc > 0 {
+		lines = append(lines, fmt.Sprintf("max-same-clients = %d", msc))
+	}
+	content := fmt.Sprintf("# Group: %s\n# Generated: %s\n%s\n", name, time.Now().Format("2006-01-02 15:04:05"), strings.Join(lines, "\n"))
+	mode := r.FormValue("cn_mode")
+	if mode == CNModeExclude || mode == CNModeWhitelist {
+		cidrs, err := managedCNCIDRs(mode)
+		if err != nil {
+			return "", err
+		}
+		content = writeCNBlock(content, mode, cidrs)
+	}
+	return content, nil
 }
 
 // ============================================================
@@ -973,11 +1614,22 @@ func handleCerts(w http.ResponseWriter, r *http.Request) {
 	certExists := fileExists(certPath)
 	keyExists := fileExists(keyPath)
 	var certSize, keySize int64
-	var certTime, keyTime string
+	var certTime, keyTime, certExpiry string
+	var certDays int
+	certValid := false
 	if certExists {
 		stat, _ := os.Stat(certPath)
 		certSize = stat.Size()
 		certTime = stat.ModTime().Format("2006-01-02 15:04:05")
+		if pemData, err := os.ReadFile(certPath); err == nil {
+			if block, _ := pem.Decode(pemData); block != nil {
+				if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+					certExpiry = cert.NotAfter.Format("2006-01-02 15:04:05")
+					certDays = int(time.Until(cert.NotAfter).Hours() / 24)
+					certValid = true
+				}
+			}
+		}
 	}
 	if keyExists {
 		stat, _ := os.Stat(keyPath)
@@ -994,6 +1646,12 @@ func handleCerts(w http.ResponseWriter, r *http.Request) {
 		"KeySize":    keySize,
 		"CertTime":   certTime,
 		"KeyTime":    keyTime,
+		"CertExpiry": certExpiry,
+		"CertDays":   certDays,
+		"CertValid":  certValid,
+		"Acme":       getAcmeStatus(),
+		"AcmeCfg":    cfg,
+		"AcmeMsg":    r.URL.Query().Get("acme_msg"),
 	}
 	renderPage(w, "certs.html", data)
 }
@@ -1427,13 +2085,14 @@ func handleLocalUserDelete(w http.ResponseWriter, r *http.Request) {
 func handleSettings(w http.ResponseWriter, r *http.Request) {
 	cfg := getConfig()
 	data := map[string]interface{}{
-		"Active":        "settings",
-		"User":          cfg.PanelUser,
-		"Pass":          cfg.PanelPass,
-		"Port":          cfg.PanelPort,
-		"NasIdentifier": cfg.NasIdentifier,
-		"AuthMode":      cfg.AuthMode,
-		"Saved":         r.URL.Query().Get("saved") == "1",
+		"Active":           "settings",
+		"User":             cfg.PanelUser,
+		"Pass":             cfg.PanelPass,
+		"Port":             cfg.PanelPort,
+		"NasIdentifier":    cfg.NasIdentifier,
+		"AuthMode":         cfg.AuthMode,
+		"ShowDefaultGroup": cfg.ShowDefaultGroup,
+		"Saved":            r.URL.Query().Get("saved") == "1",
 	}
 	renderPage(w, "settings.html", data)
 }
@@ -1457,6 +2116,7 @@ func handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		mode = "radius"
 	}
 	cfg.AuthMode = mode
+	cfg.ShowDefaultGroup = r.FormValue("show_default_group") == "on"
 	if cfg.LocalPasswd == "" {
 		cfg.LocalPasswd = "/etc/ocserv/ocpasswd"
 	}
@@ -1499,8 +2159,10 @@ func handleOcservReload(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func reloadOcserv() {
-	exec.Command("occtl", "reload").Run()
+var reloadOcserv = func() {
+	if err := exec.Command("occtl", "reload").Run(); err != nil {
+		_ = exec.Command("systemctl", "restart", "ocserv").Run()
+	}
 }
 
 func localPasswdPath(cfg *AppConfig) string {
@@ -1524,7 +2186,9 @@ func writeOcservAuthMode(mode string) {
 	if mode == "local" {
 		newAuth = fmt.Sprintf("plain[passwd=%s]", localPasswdPath(cfg))
 	} else {
-		newAuth = fmt.Sprintf("radius[config=%s,groupconfig=true,nas-identifier=%s]", cfg.RadiusConf, cfg.NasIdentifier)
+		// No groupconfig=true — see writeOcservSettings: it would switch
+		// supplemental config to 'radius' and disable local group files.
+		newAuth = fmt.Sprintf("radius[config=%s,nas-identifier=%s]", cfg.RadiusConf, cfg.NasIdentifier)
 	}
 	// Replace whatever auth line exists (exact-match replacement is fragile:
 	// e.g. install.sh writes radius without groupconfig/nas-identifier, so the
@@ -1536,39 +2200,32 @@ func writeOcservAuthMode(mode string) {
 		content = fmt.Sprintf("auth = \"%s\"\n%s", newAuth, content)
 	}
 	configPerGroupLine := fmt.Sprintf("config-per-group = %s", cfg.GroupDir)
-	if mode == "local" {
-		if !strings.Contains(content, configPerGroupLine) {
-			content += "\n" + configPerGroupLine + "\n"
-		}
-	} else {
-		content = strings.ReplaceAll(content, configPerGroupLine+"\n", "")
-		content = strings.ReplaceAll(content, configPerGroupLine+"\r\n", "")
-		content = strings.ReplaceAll(content, configPerGroupLine, "")
+	if !strings.Contains(content, configPerGroupLine) {
+		content += "\n" + configPerGroupLine + "\n"
 	}
 	_ = os.WriteFile(cfg.OcservConf, []byte(content), 0644)
-	exec.Command("systemctl", "restart", "ocserv").Run()
+	// Regenerate the select-group block (honours ShowDefaultGroup) and restart
+	// ocserv so both the auth mode and dropdown changes take effect.
+	updateSelectGroup()
 }
 
 // updateSelectGroup writes group config files and updates ocserv.conf
-// to include all available groups in select-group lines.
-// With groupconfig=true, ocserv will read group policies from RADIUS Class attribute,
-// but select-group is still needed for the client to show the group dropdown.
+// to include all available groups in select-group lines. The RADIUS Class
+// attribute (OU=group) picks the group; select-group is still needed for
+// the client to show the group dropdown.
 func updateSelectGroup() {
 	cfg := getConfig()
 	groups := listGroups(cfg.GroupDir)
 
-	// Ensure default group config exists
-	defaultGroupPath := filepath.Join(cfg.GroupDir, "default")
-	if !fileExists(defaultGroupPath) {
-		os.WriteFile(defaultGroupPath, []byte("# Default group\n"), 0644)
-	}
-
-	// Build select-group lines
+	// Build select-group lines. The fixed "default[默认组]" entry is optional
+	// (panel setting); group files always appear.
 	var lines []string
-	// Always include default group first
-	lines = append(lines, "select-group = default[默认组]")
+	if cfg.ShowDefaultGroup {
+		lines = append(lines, "select-group = default[默认组]")
+	}
 	for _, g := range groups {
-		if g.Name == "default" {
+		if g.Name == "default" && cfg.ShowDefaultGroup {
+			// avoid a duplicate entry next to the fixed one
 			continue
 		}
 		lines = append(lines, fmt.Sprintf("select-group = %s[%s]", g.Name, g.DisplayName))
@@ -1599,11 +2256,13 @@ func updateSelectGroup() {
 
 	// Insert select-group block after config-per-group line
 	configPerGroupLine := fmt.Sprintf("config-per-group = %s", cfg.GroupDir)
-	if strings.Contains(content, configPerGroupLine) {
-		content = strings.Replace(content, configPerGroupLine, configPerGroupLine+"\n"+selectGroupBlock, 1)
-	} else {
-		// Fallback: insert before Cisco compat section
-		content = strings.Replace(content, "# === Cisco compat ===", selectGroupBlock+"\n\n# === Cisco compat ===", 1)
+	if selectGroupBlock != "" {
+		if strings.Contains(content, configPerGroupLine) {
+			content = strings.Replace(content, configPerGroupLine, configPerGroupLine+"\n"+selectGroupBlock, 1)
+		} else {
+			// Fallback: insert before Cisco compat section
+			content = strings.Replace(content, "# === Cisco compat ===", selectGroupBlock+"\n\n# === Cisco compat ===", 1)
+		}
 	}
 
 	// Write updated config
@@ -1612,7 +2271,7 @@ func updateSelectGroup() {
 		return
 	}
 
-	log.Printf("select-group updated: %d groups", len(groups)+1)
+	log.Printf("select-group updated: %d groups", len(lines))
 
 	// Restart ocserv to apply changes
 	exec.Command("systemctl", "restart", "ocserv").Run()
