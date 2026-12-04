@@ -22,7 +22,7 @@ table{width:100%;border-collapse:collapse}
 table th,table td{padding:10px 12px;text-align:left;border-bottom:1px solid #334155;font-size:14px}
 table th{color:#94a3b8;font-weight:600}
 form label{display:block;margin-bottom:6px;font-size:14px;color:#94a3b8}
-form input{width:100%;padding:8px 12px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;font-size:14px;margin-bottom:16px}
+form input,form select{width:100%;padding:8px 12px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;font-size:14px;margin-bottom:16px}
 .row{display:flex;gap:20px}.col{flex:1}
 .alert{padding:12px 16px;border-radius:6px;margin-bottom:16px}
 .alert-info{background:#0c4a6e;border:1px solid #0ea5e9}
@@ -46,13 +46,34 @@ code{background:#0f172a;padding:2px 6px;border-radius:4px;font-size:13px;color:#
 </div>
 <div class="main">
 <h2 style="margin-bottom:20px;color:#38bdf8;">用户组管理</h2>
+{{if .CNMsg}}
+<div class="alert alert-success" style="background:#14532d;border:1px solid #16a34a;">{{.CNMsg}}</div>
+{{end}}
+<div class="card">
+<div class="alert alert-info">
+<p><strong>中国国内直连（分流）</strong></p>
+<p style="margin-top:8px;">数据源：ipdeny.com 聚合列表（每周自动刷新，更新后自动同步到已启用的组）。每种模式的差异：</p>
+<p style="margin-top:8px;"><strong>排除模式</strong>——组文件附加约 {{.CNCount}} 条 <code>no-route</code>，全局默认路由不变。客户端对这些地址直连。<span style="color:#fbbf24;">注意：安卓客户端因系统 API 限制不支持排除路由，会全走 VPN。</span></p>
+<p style="margin-top:8px;"><strong>白名单模式（推荐安卓用户使用）</strong>——组文件不使用默认路由，改为附加"非中国网段"的 <code>route</code> 列表。列表按块从大到小压缩到约 200 条以内（官方客户端对配置头部有约 200 条的静默上限，超出的会被丢弃），Google/Microsoft/Amazon/Cloudflare 等大网段全部保留；被压缩掉的小块流量自动回落为直连。全平台一致生效，客户端统计里可见安全路由列表。</p>
+<p style="margin-top:8px;">当前排除列表缓存：
+{{if .CNCached}}<strong style="color:#4ade80;">已就绪</strong>（{{.CNCount}} 条，更新于 {{.CNInfoSource}}）
+{{else}}<strong style="color:#f87171;">未下载</strong>{{end}}
+<a href="/groups/cnzone" class="btn btn-primary btn-sm" style="margin-left:10px;" onclick="this.textContent='更新中...'">立即更新列表</a>
+</p>
+<p style="margin-top:8px;color:#94a3b8;font-size:13px;">提示：启用分流的组，客户端连接建立会稍慢（需写入大量路由）；两种模式切换保存后自动替换，列表下载失败时保留旧缓存。</p>
+</div>
+</div>
 <div class="card">
 <div class="alert alert-info">
 <p><strong>FreeRADIUS 组策略说明</strong></p>
-<p style="margin-top:8px;">现在使用 FreeRADIUS 认证，ocserv 通过 <code>groupconfig=true</code> 读取 RADIUS 返回的 <code>Class</code> 属性来识别组。</p>
-<p style="margin-top:8px;">请在 FreeRADIUS 里给用户返回 <code>Class = OU=组名</code>，例如 <code>OU=premium</code>，ocserv 会自动套用此页面里同名组的 DNS / 路由 / 限速策略。</p>
-<p style="margin-top:8px;">本页面创建的是 ocserv 的本地组配置文件，用于定义该组的限速、路由、DNS、超时等策略。</p>
-<p style="margin-top:8px;"><strong>注意：</strong>用户连接时不需要手动输入组名；如果 FreeRADIUS 没有下发 Class，用户将使用默认组。</p>
+{{if eq .AuthMode "local"}}
+<p style="margin-top:8px;">当前为 <strong>ocserv 本地用户</strong>模式。用户组策略从 <code>config-per-group</code> 文件读取，限速、路由、DNS 和超时设置会生效。</p>
+<p style="margin-top:8px;"><strong>注意：</strong>本地用户必须属于对应组，并在客户端选择该组。</p>
+{{else}}
+<p style="margin-top:8px;">当前为 <strong>FreeRADIUS</strong> 模式。RADIUS 返回的 <code>Class = OU=组名</code> 用来选择组，<strong>本页面生成的同名组文件（限速、DNS、路由、超时）会正常生效</strong>。</p>
+<p style="margin-top:8px;">前提：ocserv.conf 的 auth 行<strong>不要带</strong> <code>groupconfig=true</code>（面板已自动保证），且 FreeRADIUS 给用户返回了对应的 <code>Class</code> 属性。</p>
+<p style="margin-top:8px;">限速单位是 <strong>bytes/sec</strong>（例如 1048576 ≈ 1MB/s）；用户连接时选择的组必须与 <code>Class</code> 返回的组一致。</p>
+{{end}}
 </div>
 </div>
 <div class="card">
@@ -78,8 +99,13 @@ code{background:#0f172a;padding:2px 6px;border-radius:4px;font-size:13px;color:#
 <td>{{if eq .SessionTimeout 0}}不限{{else}}{{.SessionTimeout}}{{end}}</td>
 <td>{{if eq .IdleTimeout 0}}无{{else}}{{.IdleTimeout}}{{end}}</td>
 <td>{{if eq .DNS ""}}默认{{else}}{{.DNS}}{{end}}</td>
-<td style="max-width:200px;word-break:break-all;">{{if eq .Routes ""}}默认{{else}}{{.Routes}}{{end}}</td>
-<td><a href="/groups/delete?name={{.Name}}" class="btn btn-danger btn-sm" onclick="return confirm('确定删除组 {{.Name}}？')">删除</a></td>
+<td style="max-width:200px;word-break:break-all;">
+{{if .CNDirect}}{{if eq .CNMode "whitelist"}}<div style="color:#4ade80;margin-bottom:4px;">国内直连 · 白名单模式 · {{.CNDirectCount}} 条</div>{{if .Routes}}<span style="color:#94a3b8;">手动: {{.Routes}}</span>{{end}}{{else}}<div style="color:#4ade80;margin-bottom:4px;">国内直连 · 排除模式 · {{.CNDirectCount}} 条</div>{{if .Routes}}<span style="color:#94a3b8;">手动: {{.Routes}}</span>{{end}}{{end}}{{else}}{{if eq .Routes ""}}默认{{else}}{{.Routes}}{{end}}{{end}}
+</td>
+<td>
+<a href="/groups?edit={{.Name}}" class="btn btn-primary btn-sm">编辑</a>
+<a href="/groups/delete?name={{.Name}}" class="btn btn-danger btn-sm" onclick="return confirm('确定删除组 {{.Name}}？')">删除</a>
+</td>
 </tr>
 {{end}}
 </tbody>
@@ -89,7 +115,43 @@ code{background:#0f172a;padding:2px 6px;border-radius:4px;font-size:13px;color:#
 {{end}}
 </div>
 <div class="card">
-<h2>创建 / 编辑用户组</h2>
+{{if .Edit}}
+<h2>编辑用户组：{{.Edit.Name}}</h2>
+<form action="/groups/save" method="POST">
+<input type="hidden" name="orig_name" value="{{.Edit.Name}}">
+<div class="row">
+<div class="col"><label>组名（不可修改，如需改名请删除后重建）</label><input type="text" name="name" value="{{.Edit.Name}}" readonly pattern="[a-zA-Z0-9_-]+"></div>
+<div class="col"><label>显示名（可选，支持中文）</label><input type="text" name="display_name" value="{{.Edit.DisplayName}}" placeholder="如 高级用户、免费用户"></div>
+<div class="col"><label>最大同连接数（0 = 使用全局设置）</label><input type="number" name="max_same_clients" value="{{.Edit.MaxSameClients}}" min="0"></div>
+</div>
+<div class="row">
+<div class="col"><label>下载限速 (bytes/sec, 0 = 不限)</label><input type="number" name="rx_data_per_sec" value="{{.Edit.RxDataPerSec}}" min="0" placeholder="1048576 = 1MB/s"></div>
+<div class="col"><label>上传限速 (bytes/sec, 0 = 不限)</label><input type="number" name="tx_data_per_sec" value="{{.Edit.TxDataPerSec}}" min="0" placeholder="1048576 = 1MB/s"></div>
+</div>
+<div class="row">
+<div class="col"><label>会话超时（秒，0 = 不限）</label><input type="number" name="session_timeout" value="{{.Edit.SessionTimeout}}" min="0" placeholder="86400 = 24小时"></div>
+<div class="col"><label>空闲超时（秒，0 = 不限）</label><input type="number" name="idle_timeout" value="{{.Edit.IdleTimeout}}" min="0" placeholder="1200 = 20分钟"></div>
+</div>
+<label>DNS 服务器（空格分隔，留空使用全局）</label>
+<input type="text" name="dns" value="{{.Edit.DNS}}" placeholder="如 8.8.8.8 1.1.1.1">
+<label>路由（空格分隔 CIDR，留空使用全局）</label>
+<input type="text" name="routes" value="{{.Edit.Routes}}" placeholder="如 10.0.0.0/8 192.168.0.0/16">
+<label>排除路由（空格分隔 CIDR）</label>
+<input type="text" name="no_routes" value="{{.Edit.NoRoutes}}" placeholder="如 192.168.1.0/24">
+<label>国内分流模式</label>
+<select name="cn_mode">
+<option value="" {{if not .Edit.CNDirect}}selected{{end}}>不启用（全部流量走 VPN）</option>
+<option value="exclude" {{if and .Edit.CNDirect (ne .Edit.CNMode "whitelist")}}selected{{end}}>排除模式：国内 IP 不走 VPN（桌面/iOS；安卓不支持）</option>
+<option value="whitelist" {{if and .Edit.CNDirect (eq .Edit.CNMode "whitelist")}}selected{{end}}>白名单模式：仅国外 IP 走 VPN（全平台含安卓，推荐）</option>
+</select>
+{{if .Edit.CNDirect}}
+<p style="color:#94a3b8;font-size:13px;margin-bottom:16px;">当前已附加 {{.Edit.CNDirectCount}} 条{{if eq .Edit.CNMode "whitelist"}}白名单{{else}}排除{{end}}路由；保存时会自动以最新列表重新生成。</p>
+{{end}}
+<button type="submit" class="btn btn-primary">保存修改</button>
+<a href="/groups" class="btn" style="background:#334155;color:#e2e8f0;text-decoration:none;">取消</a>
+</form>
+{{else}}
+<h2>创建用户组</h2>
 <form action="/groups/save" method="POST">
 <div class="row">
 <div class="col"><label>组名（字母、数字、下划线、横线）</label><input type="text" name="name" placeholder="如 premium, basic, vip" required pattern="[a-zA-Z0-9_-]+"></div>
@@ -110,8 +172,15 @@ code{background:#0f172a;padding:2px 6px;border-radius:4px;font-size:13px;color:#
 <input type="text" name="routes" placeholder="如 10.0.0.0/8 192.168.0.0/16">
 <label>排除路由（空格分隔 CIDR）</label>
 <input type="text" name="no_routes" placeholder="如 192.168.1.0/24">
+<label>国内分流模式</label>
+<select name="cn_mode">
+<option value="" selected>不启用（全部流量走 VPN）</option>
+<option value="exclude">排除模式：国内 IP 不走 VPN（桌面/iOS；安卓不支持）</option>
+<option value="whitelist">白名单模式：仅国外 IP 走 VPN（全平台含安卓，推荐）</option>
+</select>
+<p style="color:#94a3b8;font-size:13px;margin-bottom:16px;">需先在上方"立即更新列表"下载国内路由数据；白名单模式对安卓客户端同样生效。</p>
 <button type="submit" class="btn btn-primary">保存用户组</button>
-</form>
+{{end}}
 </div>
 <div class="card">
 <h2>限速参考</h2>
