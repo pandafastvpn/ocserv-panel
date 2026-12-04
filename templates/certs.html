@@ -51,7 +51,49 @@ pre{background:#0f172a;padding:12px;border-radius:6px;color:#4ade80;overflow-x:a
 <table>
 <tr><th>服务器证书</th><td>{{.CertPath}}</td><td>{{if .CertExists}}<span class="badge badge-running">已存在</span><br><small style="color:#94a3b8;">{{.CertSize}} bytes, 更新于 {{.CertTime}}</small>{{else}}<span class="badge badge-stopped">缺失</span>{{end}}</td></tr>
 <tr><th>服务器密钥</th><td>{{.KeyPath}}</td><td>{{if .KeyExists}}<span class="badge badge-running">已存在</span><br><small style="color:#94a3b8;">{{.KeySize}} bytes, 更新于 {{.KeyTime}}</small>{{else}}<span class="badge badge-stopped">缺失</span>{{end}}</td></tr>
+<tr><th>有效期</th><td>{{if .CertValid}}{{.CertExpiry}}{{else}}无法解析证书{{end}}</td><td>{{if .CertValid}}<span class="badge {{if lt .CertDays 10}}badge-stopped{{else}}badge-running{{end}}">剩余 {{.CertDays}} 天</span>{{else}}-{{end}}</td></tr>
 </table>
+</div>
+<div class="card">
+<h2>Let's Encrypt 自动证书</h2>
+{{if .AcmeMsg}}<div class="alert" style="background:#78350f;border-color:#f59e0b;color:#fde68a;">{{.AcmeMsg}}</div>{{end}}
+<div class="alert">
+<p>输入域名后自动校验 DNS 解析，通过 Let's Encrypt HTTP-01 验证申请证书，写入 ocserv 使用的 <code>server-cert.pem</code> / <code>server-key.pem</code> 并重启 ocserv。到期前设定的天数自动续期（面板每 6 小时检查一次）。</p>
+<p style="margin-top:8px;">standalone 模式要求 VPS 的 <strong>80 端口空闲</strong>且域名 A 记录指向本机；如果 80 端口已被 nginx/宝塔占用，请用 webroot 模式并填写网站根目录。</p>
+</div>
+<form action="/certs/acme" method="POST">
+<input type="hidden" name="action" value="save">
+<table>
+<tr><th style="width:180px;">域名</th><td><input name="domain" value="{{.AcmeCfg.AcmeDomain}}" placeholder="vpn.example.com" style="width:280px;padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;"></td></tr>
+<tr><th>通知邮箱</th><td><input name="email" value="{{.AcmeCfg.AcmeEmail}}" placeholder="admin@example.com" style="width:280px;padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;"></td></tr>
+<tr><th>验证方式</th><td>
+<select name="challenge" style="padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;">
+<option value="standalone" {{if ne .AcmeCfg.AcmeChallenge "webroot"}}selected{{end}}>standalone（临时占用 80 端口）</option>
+<option value="webroot" {{if eq .AcmeCfg.AcmeChallenge "webroot"}}selected{{end}}>webroot（复用现有网站的 80 端口）</option>
+</select>
+</td></tr>
+<tr><th>网站根目录</th><td><input name="webroot" value="{{.AcmeCfg.AcmeWebroot}}" placeholder="/www/wwwroot/vpn.example.com" style="width:280px;padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;"> <small style="color:#94a3b8;">仅 webroot 模式需要</small></td></tr>
+<tr><th>提前续期天数</th><td><input name="renew_days" type="number" min="1" max="90" value="{{if .AcmeCfg.AcmeRenewDays}}{{.AcmeCfg.AcmeRenewDays}}{{else}}30{{end}}" style="width:80px;padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;"> <small style="color:#94a3b8;">建议 30 天；填 3 即到期前 3 天续期</small></td></tr>
+<tr><th>自动续期</th><td><label style="display:inline;"><input type="checkbox" name="enabled" value="1" {{if .AcmeCfg.AcmeEnabled}}checked{{end}}> 开启后台自动续期</label></td></tr>
+<tr><th>测试环境</th><td><label style="display:inline;"><input type="checkbox" name="staging" value="1" {{if .AcmeCfg.AcmeStaging}}checked{{end}}> Let's Encrypt Staging（测试证书，不受正式环境频率限制）</label></td></tr>
+<tr><th>跳过解析校验</th><td><label style="display:inline;"><input type="checkbox" name="skip_dns_check" value="1" {{if .AcmeCfg.AcmeSkipDNSChk}}checked{{end}}> 域名在 NAT/代理后面时勾选（仅跳过本地校验，Let's Encrypt 仍会验证）</label></td></tr>
+</table>
+<div style="margin-top:16px;">
+<button type="submit" class="btn btn-primary">保存设置</button>
+<button type="button" class="btn btn-primary" onclick="document.getElementById('issue-form').submit();" style="margin-left:8px;">立即申请 / 续期</button>
+</div>
+</form>
+<form id="issue-form" action="/certs/acme" method="POST" style="display:none;">
+<input type="hidden" name="action" value="issue">
+</form>
+<div style="margin-top:16px;">
+<div id="acme-status" style="font-size:13px;color:#94a3b8;line-height:1.8;">
+运行中: {{if .Acme.Running}}是{{else}}否{{end}} |
+上次运行: {{.Acme.LastRun}} |
+结果: {{.Acme.LastResult}}{{if .Acme.LastError}} <span style="color:#f87171;">错误: {{.Acme.LastError}}</span>{{end}}
+{{if .Acme.DNSInfo}}<br>{{.Acme.DNSInfo}}{{end}}
+</div>
+</div>
 </div>
 <div class="card">
 <h2>上传证书</h2>
