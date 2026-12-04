@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"html"
 	"html/template"
@@ -51,6 +53,16 @@ type AppConfig struct {
 	// written as the first select-group line. Off = only group files appear
 	// in the client dropdown.
 	ShowDefaultGroup bool `json:"show_default_group"`
+
+	// ACME/Let's Encrypt managed certificate settings.
+	AcmeEnabled    bool   `json:"acme_enabled"`
+	AcmeDomain     string `json:"acme_domain"`
+	AcmeEmail      string `json:"acme_email"`
+	AcmeChallenge  string `json:"acme_challenge"` // "standalone" or "webroot"
+	AcmeWebroot    string `json:"acme_webroot"`
+	AcmeRenewDays  int    `json:"acme_renew_days"`
+	AcmeStaging    bool   `json:"acme_staging"`
+	AcmeSkipDNSChk bool   `json:"acme_skip_dns_check"`
 }
 
 type GroupConfig struct {
@@ -145,7 +157,8 @@ var (
 	tplCache  = make(map[string]*template.Template)
 )
 
-const configPath = "/opt/ocserv-panel/data/config.json"
+var configPath = "/opt/ocserv-panel/data/config.json"
+
 const templateDir = "/opt/ocserv-panel/templates"
 
 // ============================================================
@@ -249,6 +262,7 @@ func main() {
 
 	ensureHostNetworking()
 	go startCNZoneRefresher()
+	go startAcmeRenewer()
 
 	mux := http.NewServeMux()
 
@@ -271,6 +285,8 @@ func main() {
 	mux.HandleFunc("/sessions/json", authMiddleware(handleSessionsJSON))
 	mux.HandleFunc("/certs", authMiddleware(handleCerts))
 	mux.HandleFunc("/certs/upload", authMiddleware(handleCertUpload))
+	mux.HandleFunc("/certs/acme", authMiddleware(handleCertACME))
+	mux.HandleFunc("/certs/acme-status", authMiddleware(handleCertACMEStatus))
 	mux.HandleFunc("/monitor", authMiddleware(handleMonitor))
 	mux.HandleFunc("/monitor/json", authMiddleware(handleMonitorJSON))
 	mux.HandleFunc("/settings", authMiddleware(handleSettings))
@@ -1598,11 +1614,22 @@ func handleCerts(w http.ResponseWriter, r *http.Request) {
 	certExists := fileExists(certPath)
 	keyExists := fileExists(keyPath)
 	var certSize, keySize int64
-	var certTime, keyTime string
+	var certTime, keyTime, certExpiry string
+	var certDays int
+	certValid := false
 	if certExists {
 		stat, _ := os.Stat(certPath)
 		certSize = stat.Size()
 		certTime = stat.ModTime().Format("2006-01-02 15:04:05")
+		if pemData, err := os.ReadFile(certPath); err == nil {
+			if block, _ := pem.Decode(pemData); block != nil {
+				if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+					certExpiry = cert.NotAfter.Format("2006-01-02 15:04:05")
+					certDays = int(time.Until(cert.NotAfter).Hours() / 24)
+					certValid = true
+				}
+			}
+		}
 	}
 	if keyExists {
 		stat, _ := os.Stat(keyPath)
@@ -1619,6 +1646,12 @@ func handleCerts(w http.ResponseWriter, r *http.Request) {
 		"KeySize":    keySize,
 		"CertTime":   certTime,
 		"KeyTime":    keyTime,
+		"CertExpiry": certExpiry,
+		"CertDays":   certDays,
+		"CertValid":  certValid,
+		"Acme":       getAcmeStatus(),
+		"AcmeCfg":    cfg,
+		"AcmeMsg":    r.URL.Query().Get("acme_msg"),
 	}
 	renderPage(w, "certs.html", data)
 }
@@ -2126,8 +2159,10 @@ func handleOcservReload(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func reloadOcserv() {
-	exec.Command("occtl", "reload").Run()
+var reloadOcserv = func() {
+	if err := exec.Command("occtl", "reload").Run(); err != nil {
+		_ = exec.Command("systemctl", "restart", "ocserv").Run()
+	}
 }
 
 func localPasswdPath(cfg *AppConfig) string {
