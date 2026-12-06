@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"html"
 	"html/template"
@@ -16,6 +18,7 @@ import (
 	"math/bits"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,15 +57,19 @@ type AppConfig struct {
 	// in the client dropdown.
 	ShowDefaultGroup bool `json:"show_default_group"`
 
-	// ACME/Let's Encrypt managed certificate settings.
-	AcmeEnabled    bool   `json:"acme_enabled"`
-	AcmeDomain     string `json:"acme_domain"`
-	AcmeEmail      string `json:"acme_email"`
-	AcmeChallenge  string `json:"acme_challenge"` // "standalone" or "webroot"
-	AcmeWebroot    string `json:"acme_webroot"`
-	AcmeRenewDays  int    `json:"acme_renew_days"`
-	AcmeStaging    bool   `json:"acme_staging"`
-	AcmeSkipDNSChk bool   `json:"acme_skip_dns_check"`
+	// Let's Encrypt integration (driven through acme.sh). The panel issues and
+	// renews certificates, then installs them where ocserv expects them
+	// ({cert_dir}/server-cert.pem + server-key.pem). External ports: HTTP-01
+	// needs port 80 free; DNS-01 needs provider API credentials.
+	AcmeScript      string            `json:"acme_script"` // path to acme.sh
+	AcmeDomain      string            `json:"acme_domain"`
+	AcmeEmail       string            `json:"acme_email"`
+	AcmeChallenge   string            `json:"acme_challenge"`    // "http" | "dns"
+	AcmeDNSProvider string            `json:"acme_dns_provider"` // dns_cf | dns_ali | dns_dp
+	AcmeDNSEnv      map[string]string `json:"acme_dns_env"`      // DNS API credentials by env name
+	AcmeAutoRenew   bool              `json:"acme_auto_renew"`
+	AcmeRenewDays   int               `json:"acme_renew_days"` // renew when this many days remain
+	AcmeIssued      bool              `json:"acme_issued"`     // cert was issued by the panel
 }
 
 type GroupConfig struct {
@@ -157,8 +164,7 @@ var (
 	tplCache  = make(map[string]*template.Template)
 )
 
-var configPath = "/opt/ocserv-panel/data/config.json"
-
+const configPath = "/opt/ocserv-panel/data/config.json"
 const templateDir = "/opt/ocserv-panel/templates"
 
 // ============================================================
@@ -262,7 +268,7 @@ func main() {
 
 	ensureHostNetworking()
 	go startCNZoneRefresher()
-	go startAcmeRenewer()
+	go startCertRenewer()
 
 	mux := http.NewServeMux()
 
@@ -285,8 +291,11 @@ func main() {
 	mux.HandleFunc("/sessions/json", authMiddleware(handleSessionsJSON))
 	mux.HandleFunc("/certs", authMiddleware(handleCerts))
 	mux.HandleFunc("/certs/upload", authMiddleware(handleCertUpload))
-	mux.HandleFunc("/certs/acme", authMiddleware(handleCertACME))
-	mux.HandleFunc("/certs/acme-status", authMiddleware(handleCertACMEStatus))
+	mux.HandleFunc("/certs/acme/save", authMiddleware(handleAcmeSave))
+	mux.HandleFunc("/certs/acme/check", authMiddleware(handleAcmeCheck))
+	mux.HandleFunc("/certs/acme/issue", authMiddleware(handleAcmeIssue))
+	mux.HandleFunc("/certs/acme/renew", authMiddleware(handleAcmeRenew))
+	mux.HandleFunc("/certs/acme/status", authMiddleware(handleAcmeStatus))
 	mux.HandleFunc("/monitor", authMiddleware(handleMonitor))
 	mux.HandleFunc("/monitor/json", authMiddleware(handleMonitorJSON))
 	mux.HandleFunc("/settings", authMiddleware(handleSettings))
@@ -1604,39 +1613,453 @@ func getOnlineUserCount() int {
 }
 
 // ============================================================
-// Certificates
+// Certificates + Let's Encrypt (acme.sh)
 // ============================================================
 
-func handleCerts(w http.ResponseWriter, r *http.Request) {
+// certInfo summarises the certificate ocserv is currently serving.
+type certInfo struct {
+	CN           string
+	Issuer       string
+	SANs         []string
+	NotBeforeStr string
+	NotAfterStr  string
+	DaysLeft     int
+	IsLE         bool
+	Err          string
+}
+
+func describeCert(path string) *certInfo {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return &certInfo{Err: "读取失败: " + err.Error()}
+	}
+	for {
+		var block *pem.Block
+		block, data = pem.Decode(data)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		crt, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return &certInfo{Err: "解析失败: " + err.Error()}
+		}
+		info := &certInfo{
+			CN:           crt.Subject.CommonName,
+			Issuer:       crt.Issuer.CommonName,
+			SANs:         crt.DNSNames,
+			NotBeforeStr: crt.NotBefore.Format("2006-01-02 15:04:05"),
+			NotAfterStr:  crt.NotAfter.Format("2006-01-02 15:04:05"),
+			DaysLeft:     int(time.Until(crt.NotAfter).Hours() / 24),
+			IsLE:         strings.Contains(crt.Issuer.String(), "Let's Encrypt"),
+		}
+		if info.CN == "" && len(crt.DNSNames) > 0 {
+			info.CN = crt.DNSNames[0]
+		}
+		return info
+	}
+	return &certInfo{Err: "文件中未找到 PEM 证书"}
+}
+
+type dnsField struct {
+	Env   string // environment variable name read by the acme.sh DNS hook
+	Label string
+}
+
+type dnsProvider struct {
+	ID     string // value passed to `acme.sh --dns`
+	Name   string
+	Fields []dnsField
+}
+
+var dnsProviders = []dnsProvider{
+	{ID: "dns_cf", Name: "Cloudflare", Fields: []dnsField{
+		{Env: "CF_Token", Label: "API Token（需 Zone.DNS 编辑权限）"},
+		{Env: "CF_Account_ID", Label: "Account ID（可选）"},
+	}},
+	{ID: "dns_ali", Name: "阿里云 DNS", Fields: []dnsField{
+		{Env: "Ali_Key", Label: "AccessKey ID"},
+		{Env: "Ali_Secret", Label: "AccessKey Secret"},
+	}},
+	{ID: "dns_dp", Name: "DNSPod", Fields: []dnsField{
+		{Env: "DP_Id", Label: "Token ID"},
+		{Env: "DP_Key", Label: "Token 密钥"},
+	}},
+}
+
+func findDNSProvider(id string) *dnsProvider {
+	for i := range dnsProviders {
+		if dnsProviders[i].ID == id {
+			return &dnsProviders[i]
+		}
+	}
+	return nil
+}
+
+func acmeScriptPath(cfg *AppConfig) string {
+	if s := strings.TrimSpace(cfg.AcmeScript); s != "" {
+		return s
+	}
+	return "/root/.acme.sh/acme.sh"
+}
+
+func acmeRenewDays(cfg *AppConfig) int {
+	d := cfg.AcmeRenewDays
+	if d <= 0 {
+		d = 30
+	}
+	if d > 60 {
+		d = 60
+	}
+	return d
+}
+
+func acmeChallenge(cfg *AppConfig) string {
+	if cfg.AcmeChallenge == "dns" {
+		return "dns"
+	}
+	return "http"
+}
+
+// normalizeDomain accepts pasted values like "https://vpn.example.com/" and
+// reduces them to the bare hostname.
+func normalizeDomain(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	if i := strings.IndexAny(s, "/:?# \t"); i >= 0 {
+		s = s[:i]
+	}
+	return s
+}
+
+type domainCheck struct {
+	Domain   string
+	Resolved []string
+	ServerIP string
+	Match    bool
+	Err      string
+}
+
+// doDomainCheck resolves the domain and compares it with the machine's public
+// IP. A mismatch is a warning for the user, not a hard failure (CDNs and
+// multi-record setups legitimately differ).
+func doDomainCheck(domain string) domainCheck {
+	res := domainCheck{Domain: domain}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupHost(ctx, domain)
+	if err != nil {
+		res.Err = "DNS 解析失败: " + err.Error()
+	} else {
+		sort.Strings(ips)
+		res.Resolved = ips
+	}
+	res.ServerIP = detectServerIP()
+	for _, ip := range res.Resolved {
+		if ip == res.ServerIP {
+			res.Match = true
+			break
+		}
+	}
+	return res
+}
+
+// detectServerIP returns the machine's public IPv4 address, falling back to
+// the local outbound interface address.
+func detectServerIP() string {
+	client := &http.Client{Timeout: 6 * time.Second}
+	for _, u := range []string{"https://api.ipify.org", "https://ifconfig.me/ip"} {
+		resp, err := client.Get(u)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+		resp.Body.Close()
+		if ip := strings.TrimSpace(string(body)); net.ParseIP(ip) != nil {
+			return ip
+		}
+	}
+	if conn, err := net.Dial("udp", "223.5.5.5:53"); err == nil {
+		defer conn.Close()
+		if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+			return addr.IP.String()
+		}
+	}
+	return ""
+}
+
+// acmeTaskState tracks the single in-flight acme.sh operation so the UI can
+// poll it and concurrent submissions are rejected.
+type acmeTaskState struct {
+	mu       sync.Mutex
+	running  bool
+	action   string
+	output   string
+	success  bool
+	started  time.Time
+	finished time.Time
+}
+
+var acmeTask acmeTaskState
+
+func (t *acmeTaskState) isRunning() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.running
+}
+
+func (t *acmeTaskState) begin(action string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.running {
+		return false
+	}
+	t.running = true
+	t.action = action
+	t.output = ""
+	t.success = false
+	t.started = time.Now()
+	t.finished = time.Time{}
+	return true
+}
+
+func (t *acmeTaskState) finish(output string, success bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.running = false
+	t.output = output
+	t.success = success
+	t.finished = time.Now()
+}
+
+func (t *acmeTaskState) snapshot() map[string]interface{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	m := map[string]interface{}{
+		"Running": t.running,
+		"Action":  t.action,
+		"Output":  t.output,
+		"Success": t.success,
+	}
+	if !t.started.IsZero() {
+		m["Started"] = t.started.Format("15:04:05")
+	}
+	if !t.finished.IsZero() {
+		m["Finished"] = t.finished.Format("2006-01-02 15:04:05")
+	}
+	return m
+}
+
+func startAcmeTask(action string, fn func() (string, error)) bool {
+	if !acmeTask.begin(action) {
+		return false
+	}
+	go func() {
+		out, err := fn()
+		if err != nil {
+			out = strings.TrimSpace(out + "\n\n[失败] " + err.Error())
+		}
+		acmeTask.finish(out, err == nil)
+	}()
+	return true
+}
+
+// runAcmeCmd executes acme.sh with every configured DNS credential exported as
+// an environment variable.
+func runAcmeCmd(script string, cfg *AppConfig, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, script, args...)
+	env := os.Environ()
+	for k, v := range cfg.AcmeDNSEnv {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		err = fmt.Errorf("acme.sh 执行超过 5 分钟，已终止")
+	}
+	return strings.TrimSpace(string(out)), err
+}
+
+// buildIssueArgs turns the panel settings into `acme.sh --issue` arguments.
+// acme.sh's --days counts days since issue, so renew-before-expiry N maps to
+// 90-N (Let's Encrypt certificates are valid for 90 days).
+func buildIssueArgs(cfg *AppConfig) ([]string, string, error) {
+	days := 90 - acmeRenewDays(cfg)
+	args := []string{"--issue", "-d", cfg.AcmeDomain, "--server", "letsencrypt", "--days", strconv.Itoa(days)}
+	if email := strings.TrimSpace(cfg.AcmeEmail); email != "" {
+		args = append(args, "--accountemail", email)
+	}
+	if acmeChallenge(cfg) == "dns" {
+		p := findDNSProvider(cfg.AcmeDNSProvider)
+		if p == nil {
+			return nil, "", fmt.Errorf("未知的 DNS 服务商: %s", cfg.AcmeDNSProvider)
+		}
+		args = append(args, "--dns", p.ID)
+		return args, "DNS-01（" + p.Name + "）", nil
+	}
+	args = append(args, "--standalone")
+	return args, "HTTP-01（80 端口）", nil
+}
+
+func installCertToOcserv(cfg *AppConfig) (string, error) {
+	certPath := filepath.Join(cfg.CertDir, "server-cert.pem")
+	keyPath := filepath.Join(cfg.CertDir, "server-key.pem")
+	out, err := runAcmeCmd(acmeScriptPath(cfg), cfg,
+		"--install-cert", "-d", cfg.AcmeDomain,
+		"--key-file", keyPath,
+		"--fullchain-file", certPath,
+		"--reloadcmd", "systemctl reload ocserv || systemctl restart ocserv",
+	)
+	// Belt and braces: make sure ocserv picks up the new files even if the
+	// saved reloadcmd path failed.
+	exec.Command("systemctl", "reload", "ocserv").Run()
+	return out, err
+}
+
+func acmeIssueFlow(cfg *AppConfig) (string, error) {
+	script := acmeScriptPath(cfg)
+	if !fileExists(script) {
+		return "", fmt.Errorf("未找到 acme.sh（%s），请重新运行 install.sh", script)
+	}
+	args, modeDesc, err := buildIssueArgs(cfg)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "== 通过 %s 为 %s 申请证书（Let's Encrypt）==\n\n", modeDesc, cfg.AcmeDomain)
+	out, err := runAcmeCmd(script, cfg, args...)
+	b.WriteString(out)
+	if err != nil {
+		// acme.sh exits 2 when the existing certificate is still valid and not
+		// due for renewal yet; that is not a failure.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 {
+			b.WriteString("\n\n证书仍在有效期内，acme.sh 跳过了申请（如需强制重签请点「立即续期」）。已重新安装现有证书并重载 ocserv。")
+			instOut, instErr := installCertToOcserv(cfg)
+			b.WriteString("\n" + instOut)
+			return b.String(), instErr
+		}
+		return b.String(), err
+	}
+	b.WriteString("\n\n== 安装证书并重载 ocserv ==\n")
+	instOut, err := installCertToOcserv(cfg)
+	b.WriteString(instOut)
+	return b.String(), err
+}
+
+func acmeRenewFlow(cfg *AppConfig, force bool) (string, error) {
+	script := acmeScriptPath(cfg)
+	if !fileExists(script) {
+		return "", fmt.Errorf("未找到 acme.sh（%s），请重新运行 install.sh", script)
+	}
+	args := []string{"--renew", "-d", cfg.AcmeDomain}
+	if force {
+		args = append(args, "--force")
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "== 续期证书: %s ==\n\n", cfg.AcmeDomain)
+	out, err := runAcmeCmd(script, cfg, args...)
+	b.WriteString(out)
+	if err != nil {
+		return b.String(), err
+	}
+	b.WriteString("\n\n== 安装证书并重载 ocserv ==\n")
+	instOut, err := installCertToOcserv(cfg)
+	b.WriteString(instOut)
+	return b.String(), err
+}
+
+// startCertRenewer checks the certificate twice a day (and shortly after
+// startup) and renews it via acme.sh when it is within AcmeRenewDays of
+// expiry. acme.sh's own cron is intentionally not used: the panel is the
+// single scheduler so the renewal threshold is authoritative.
+func startCertRenewer() {
+	time.Sleep(time.Minute)
+	tryAutoRenewCert()
+	ticker := time.NewTicker(12 * time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+		tryAutoRenewCert()
+	}
+}
+
+func tryAutoRenewCert() {
 	cfg := getConfig()
+	if !cfg.AcmeAutoRenew || cfg.AcmeDomain == "" || !cfg.AcmeIssued {
+		return
+	}
+	if acmeTask.isRunning() {
+		return
+	}
+	info := describeCert(filepath.Join(cfg.CertDir, "server-cert.pem"))
+	if info.Err != "" {
+		return
+	}
+	threshold := acmeRenewDays(cfg)
+	if info.DaysLeft > threshold {
+		return
+	}
+	log.Printf("ACME 自动续期: %s 剩余 %d 天（阈值 %d 天），开始续期", cfg.AcmeDomain, info.DaysLeft, threshold)
+	taskCfg := *cfg
+	if !startAcmeTask("auto-renew", func() (string, error) {
+		out, err := acmeRenewFlow(&taskCfg, true)
+		if err != nil {
+			log.Printf("ACME 自动续期失败: %v\n%s", err, out)
+			return out, err
+		}
+		log.Printf("ACME 自动续期成功: %s", taskCfg.AcmeDomain)
+		c := *getConfig()
+		c.AcmeIssued = true
+		setConfig(&c)
+		return out, nil
+	}) {
+		log.Printf("ACME 自动续期: 上一个任务仍在执行，跳过本轮")
+	}
+}
+
+// buildCertsData assembles the template view model for /certs.
+func buildCertsData(cfg *AppConfig, r *http.Request) map[string]interface{} {
 	certPath := filepath.Join(cfg.CertDir, "server-cert.pem")
 	keyPath := filepath.Join(cfg.CertDir, "server-key.pem")
 	certExists := fileExists(certPath)
 	keyExists := fileExists(keyPath)
 	var certSize, keySize int64
-	var certTime, keyTime, certExpiry string
-	var certDays int
-	certValid := false
+	var certTime, keyTime string
 	if certExists {
-		stat, _ := os.Stat(certPath)
-		certSize = stat.Size()
-		certTime = stat.ModTime().Format("2006-01-02 15:04:05")
-		if pemData, err := os.ReadFile(certPath); err == nil {
-			if block, _ := pem.Decode(pemData); block != nil {
-				if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
-					certExpiry = cert.NotAfter.Format("2006-01-02 15:04:05")
-					certDays = int(time.Until(cert.NotAfter).Hours() / 24)
-					certValid = true
-				}
-			}
+		if stat, err := os.Stat(certPath); err == nil {
+			certSize = stat.Size()
+			certTime = stat.ModTime().Format("2006-01-02 15:04:05")
 		}
 	}
 	if keyExists {
-		stat, _ := os.Stat(keyPath)
-		keySize = stat.Size()
-		keyTime = stat.ModTime().Format("2006-01-02 15:04:05")
+		if stat, err := os.Stat(keyPath); err == nil {
+			keySize = stat.Size()
+			keyTime = stat.ModTime().Format("2006-01-02 15:04:05")
+		}
 	}
-	data := map[string]interface{}{
+
+	var providers []map[string]interface{}
+	for _, p := range dnsProviders {
+		fields := make([]map[string]string, 0, len(p.Fields))
+		for _, f := range p.Fields {
+			fields = append(fields, map[string]string{
+				"Env": f.Env, "Label": f.Label, "Value": cfg.AcmeDNSEnv[f.Env],
+			})
+		}
+		providers = append(providers, map[string]interface{}{
+			"ID": p.ID, "Name": p.Name, "Fields": fields,
+		})
+	}
+
+	q := r.URL.Query()
+	return map[string]interface{}{
 		"Active":     "certs",
 		"CertPath":   certPath,
 		"KeyPath":    keyPath,
@@ -1646,14 +2069,28 @@ func handleCerts(w http.ResponseWriter, r *http.Request) {
 		"KeySize":    keySize,
 		"CertTime":   certTime,
 		"KeyTime":    keyTime,
-		"CertExpiry": certExpiry,
-		"CertDays":   certDays,
-		"CertValid":  certValid,
-		"Acme":       getAcmeStatus(),
-		"AcmeCfg":    cfg,
-		"AcmeMsg":    r.URL.Query().Get("acme_msg"),
+		"Cert":       describeCert(certPath),
+
+		"AcmeScript":    acmeScriptPath(cfg),
+		"AcmeScriptOK":  fileExists(acmeScriptPath(cfg)),
+		"AcmeDomain":    cfg.AcmeDomain,
+		"AcmeEmail":     cfg.AcmeEmail,
+		"AcmeChallenge": acmeChallenge(cfg),
+		"AcmeProvider":  cfg.AcmeDNSProvider,
+		"AcmeAutoRenew": cfg.AcmeAutoRenew,
+		"AcmeRenewDays": acmeRenewDays(cfg),
+		"AcmeIssued":    cfg.AcmeIssued,
+		"Providers":     providers,
+		"Task":          acmeTask.snapshot(),
+
+		"Saved":   q.Get("saved") == "1",
+		"Started": q.Get("started") == "1",
+		"ErrMsg":  q.Get("err"),
 	}
-	renderPage(w, "certs.html", data)
+}
+
+func handleCerts(w http.ResponseWriter, r *http.Request) {
+	renderPage(w, "certs.html", buildCertsData(getConfig(), r))
 }
 
 func handleCertUpload(w http.ResponseWriter, r *http.Request) {
@@ -1724,11 +2161,180 @@ func handleCertUpload(w http.ResponseWriter, r *http.Request) {
 	log.Printf("证书已上传: cert=%s (%d bytes), key=%s (%d bytes)",
 		certHeader.Filename, certStat.Size(), keyHeader.Filename, keyStat.Size())
 
+	// A manually uploaded certificate pauses ACME auto-renewal; re-issuing
+	// through the Let's Encrypt section re-enables it.
+	c := *getConfig()
+	c.AcmeIssued = false
+	setConfig(&c)
+
 	// Reload ocserv to pick up new cert
 	exec.Command("systemctl", "restart", "ocserv").Run()
 	time.Sleep(2 * time.Second)
 
 	http.Redirect(w, r, "/certs", http.StatusSeeOther)
+}
+
+// saveAcmeSettingsFromForm persists the Let's Encrypt form fields and returns
+// the validated domain.
+func saveAcmeSettingsFromForm(r *http.Request) (string, error) {
+	cfg := getConfig()
+	domain := normalizeDomain(r.FormValue("domain"))
+	if domain != "" && !isValidDomain(domain) {
+		return "", fmt.Errorf("域名格式无效: %s", domain)
+	}
+	cfg.AcmeDomain = domain
+	cfg.AcmeEmail = strings.TrimSpace(r.FormValue("email"))
+
+	mode := r.FormValue("challenge")
+	if mode != "dns" {
+		mode = "http"
+	}
+	cfg.AcmeChallenge = mode
+
+	provider := r.FormValue("provider")
+	if findDNSProvider(provider) == nil {
+		provider = dnsProviders[0].ID
+	}
+	cfg.AcmeDNSProvider = provider
+
+	creds := make(map[string]string)
+	for _, p := range dnsProviders {
+		for _, f := range p.Fields {
+			if v := strings.TrimSpace(r.FormValue("env_" + f.Env)); v != "" {
+				creds[f.Env] = v
+			}
+		}
+	}
+	cfg.AcmeDNSEnv = creds
+
+	days := atoiDefault(r.FormValue("renew_days"), 30)
+	if days < 1 {
+		days = 1
+	}
+	if days > 60 {
+		days = 60
+	}
+	cfg.AcmeRenewDays = days
+	cfg.AcmeAutoRenew = r.FormValue("auto_renew") == "on"
+	setConfig(cfg)
+	return domain, nil
+}
+
+func handleAcmeSave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Redirect(w, r, "/certs", http.StatusSeeOther)
+		return
+	}
+	r.ParseForm()
+	if _, err := saveAcmeSettingsFromForm(r); err != nil {
+		http.Redirect(w, r, "/certs?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/certs?saved=1", http.StatusSeeOther)
+}
+
+func handleAcmeCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Redirect(w, r, "/certs", http.StatusSeeOther)
+		return
+	}
+	r.ParseForm()
+	domain, err := saveAcmeSettingsFromForm(r)
+	if err == nil && domain == "" {
+		err = fmt.Errorf("请先填写域名")
+	}
+	data := buildCertsData(getConfig(), r)
+	if err != nil {
+		data["Check"] = map[string]interface{}{"Err": err.Error()}
+	} else {
+		res := doDomainCheck(domain)
+		data["Check"] = map[string]interface{}{
+			"Domain":   res.Domain,
+			"Resolved": strings.Join(res.Resolved, ", "),
+			"ServerIP": res.ServerIP,
+			"Match":    res.Match,
+			"Err":      res.Err,
+		}
+	}
+	renderPage(w, "certs.html", data)
+}
+
+func handleAcmeIssue(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Redirect(w, r, "/certs", http.StatusSeeOther)
+		return
+	}
+	r.ParseForm()
+	domain, err := saveAcmeSettingsFromForm(r)
+	if err == nil && domain == "" {
+		err = fmt.Errorf("请先填写域名")
+	}
+	cfg := getConfig()
+	if err == nil && acmeChallenge(cfg) == "dns" && len(cfg.AcmeDNSEnv) == 0 {
+		err = fmt.Errorf("DNS-01 模式需要填写 DNS 服务商 API 凭据")
+	}
+	if err == nil && !fileExists(acmeScriptPath(cfg)) {
+		err = fmt.Errorf("未找到 acme.sh（%s），请重新运行 install.sh", acmeScriptPath(cfg))
+	}
+	if err == nil {
+		taskCfg := *cfg
+		if !startAcmeTask("issue", func() (string, error) {
+			out, err := acmeIssueFlow(&taskCfg)
+			if err == nil {
+				c := *getConfig()
+				c.AcmeIssued = true
+				setConfig(&c)
+			}
+			return out, err
+		}) {
+			err = fmt.Errorf("已有证书任务正在执行，请稍候")
+		}
+	}
+	if err != nil {
+		http.Redirect(w, r, "/certs?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/certs?started=1", http.StatusSeeOther)
+}
+
+func handleAcmeRenew(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Redirect(w, r, "/certs", http.StatusSeeOther)
+		return
+	}
+	r.ParseForm()
+	domain, err := saveAcmeSettingsFromForm(r)
+	if err == nil && domain == "" {
+		err = fmt.Errorf("请先填写域名")
+	}
+	cfg := getConfig()
+	if err == nil && !fileExists(acmeScriptPath(cfg)) {
+		err = fmt.Errorf("未找到 acme.sh（%s），请重新运行 install.sh", acmeScriptPath(cfg))
+	}
+	if err == nil {
+		taskCfg := *cfg
+		if !startAcmeTask("renew", func() (string, error) {
+			out, err := acmeRenewFlow(&taskCfg, true)
+			if err == nil {
+				c := *getConfig()
+				c.AcmeIssued = true
+				setConfig(&c)
+			}
+			return out, err
+		}) {
+			err = fmt.Errorf("已有证书任务正在执行，请稍候")
+		}
+	}
+	if err != nil {
+		http.Redirect(w, r, "/certs?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/certs?started=1", http.StatusSeeOther)
+}
+
+func handleAcmeStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(acmeTask.snapshot())
 }
 
 // ============================================================
@@ -2159,10 +2765,8 @@ func handleOcservReload(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-var reloadOcserv = func() {
-	if err := exec.Command("occtl", "reload").Run(); err != nil {
-		_ = exec.Command("systemctl", "restart", "ocserv").Run()
-	}
+func reloadOcserv() {
+	exec.Command("occtl", "reload").Run()
 }
 
 func localPasswdPath(cfg *AppConfig) string {

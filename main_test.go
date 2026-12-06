@@ -1,10 +1,22 @@
 package main
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"html/template"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWriteCNBlockExcludeAppend(t *testing.T) {
@@ -147,4 +159,145 @@ func sortedRanges(rs []ipRange) []ipRange {
 func parseCIDRForTest(s string) (interface{}, interface{}, error) {
 	_, ipnet, err := net.ParseCIDR(s)
 	return nil, ipnet, err
+}
+
+func TestNormalizeDomain(t *testing.T) {
+	cases := map[string]string{
+		"vpn.example.com":             "vpn.example.com",
+		" https://VPN.Example.com/ ":  "vpn.example.com",
+		"http://vpn.example.com:8443": "vpn.example.com",
+		"vpn.example.com/path?x=1":    "vpn.example.com",
+	}
+	for in, want := range cases {
+		if got := normalizeDomain(in); got != want {
+			t.Fatalf("normalizeDomain(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestAcmeRenewDaysClamp(t *testing.T) {
+	if got := acmeRenewDays(&AppConfig{}); got != 30 {
+		t.Fatalf("default = %d, want 30", got)
+	}
+	if got := acmeRenewDays(&AppConfig{AcmeRenewDays: 3}); got != 3 {
+		t.Fatalf("= %d, want 3", got)
+	}
+	if got := acmeRenewDays(&AppConfig{AcmeRenewDays: 999}); got != 60 {
+		t.Fatalf("clamp = %d, want 60", got)
+	}
+}
+
+func TestBuildIssueArgs(t *testing.T) {
+	args, mode, err := buildIssueArgs(&AppConfig{AcmeDomain: "vpn.example.com", AcmeChallenge: "http", AcmeRenewDays: 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--issue", "-d vpn.example.com", "--server letsencrypt", "--standalone", "--days 60"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("http args missing %q: %v", want, args)
+		}
+	}
+	if !strings.Contains(mode, "HTTP-01") {
+		t.Fatalf("mode = %q", mode)
+	}
+
+	// 3-day threshold -> renew 87 days after issue.
+	args, _, err = buildIssueArgs(&AppConfig{AcmeDomain: "vpn.example.com", AcmeChallenge: "http", AcmeRenewDays: 3})
+	if err != nil || !strings.Contains(strings.Join(args, " "), "--days 87") {
+		t.Fatalf("days mapping wrong: %v %v", args, err)
+	}
+
+	args, mode, err = buildIssueArgs(&AppConfig{AcmeDomain: "vpn.example.com", AcmeChallenge: "dns", AcmeDNSProvider: "dns_cf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(args, " "), "--dns dns_cf") || !strings.Contains(mode, "DNS-01") {
+		t.Fatalf("dns args wrong: %v mode=%q", args, mode)
+	}
+
+	if _, _, err := buildIssueArgs(&AppConfig{AcmeDomain: "vpn.example.com", AcmeChallenge: "dns", AcmeDNSProvider: "nope"}); err == nil {
+		t.Fatal("unknown provider should error")
+	}
+}
+
+func TestDescribeCertSelfSigned(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server-cert.pem")
+	writeSelfSignedPEM(t, path, "vpn.example.com", 89*24*time.Hour)
+
+	info := describeCert(path)
+	if info.Err != "" {
+		t.Fatalf("describeCert error: %s", info.Err)
+	}
+	if info.CN != "vpn.example.com" {
+		t.Fatalf("CN = %q", info.CN)
+	}
+	if info.DaysLeft < 88 || info.DaysLeft > 90 {
+		t.Fatalf("DaysLeft = %d", info.DaysLeft)
+	}
+	if info.IsLE {
+		t.Fatal("self-signed cert must not be flagged as Let's Encrypt")
+	}
+}
+
+func writeSelfSignedPEM(t *testing.T, path, cn string, validity time.Duration) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: cn},
+		DNSNames:     []string{cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(validity),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := pem.Encode(f, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCertsTemplateRenders(t *testing.T) {
+	tpl, err := template.New("certs.html").Funcs(tplFuncs).ParseFiles(filepath.Join("templates", "certs.html"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	req := httptest.NewRequest("GET", "/certs", nil)
+	data := buildCertsData(&AppConfig{AcmeDNSEnv: map[string]string{"CF_Token": "tok"}}, req)
+
+	// Exercise the populated-certificate and running-task branches.
+	data["Cert"] = &certInfo{
+		CN: "vpn.example.com", Issuer: "R11",
+		SANs:         []string{"vpn.example.com", "www.example.com"},
+		NotBeforeStr: "2026-01-01 00:00:00", NotAfterStr: "2026-04-01 00:00:00",
+		DaysLeft: 45, IsLE: true,
+	}
+	data["CertExists"] = true
+	data["AcmeIssued"] = true
+	data["AcmeAutoRenew"] = true
+	data["Task"] = map[string]interface{}{
+		"Running": true, "Action": "issue", "Started": "12:00:00", "Output": "", "Success": false,
+	}
+
+	var buf bytes.Buffer
+	if err := tpl.ExecuteTemplate(&buf, "certs.html", data); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"Let's Encrypt", "vpn.example.com", "立即申请证书", "任务状态"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rendered page missing %q", want)
+		}
+	}
 }

@@ -108,6 +108,7 @@ apt-get install -y \
     net-tools \
     procps \
     gnutls-bin \
+    socat \
     lsof \
     build-essential \
     meson \
@@ -253,6 +254,31 @@ fi
 export PATH=$PATH:/usr/local/go/bin
 export GOPATH=/root/go
 export GOPROXY=https://goproxy.cn,direct
+
+# ============================================================
+# 3.5 acme.sh (Let's Encrypt client driven by the panel)
+# ============================================================
+step "3.5/9 Installing acme.sh (Let's Encrypt client)..."
+
+if [ ! -f /root/.acme.sh/acme.sh ]; then
+    if curl -fsSL --max-time 60 https://get.acme.sh 2>/dev/null | sh -s email=admin@example.com >/dev/null 2>&1; then
+        info "acme.sh installed via get.acme.sh."
+    else
+        warn "get.acme.sh failed, trying wget..."
+        if wget -qO- --timeout=60 https://get.acme.sh 2>/dev/null | sh -s email=admin@example.com >/dev/null 2>&1; then
+            info "acme.sh installed via wget."
+        else
+            warn "acme.sh installation failed. The panel's Let's Encrypt feature will be unavailable."
+            warn "Install manually with: curl https://get.acme.sh | sh"
+        fi
+    fi
+fi
+
+if [ -f /root/.acme.sh/acme.sh ]; then
+    info "acme.sh ready: $(/root/.acme.sh/acme.sh --version 2>/dev/null | tail -1)"
+else
+    warn "acme.sh not found at /root/.acme.sh/acme.sh"
+fi
 
 # ============================================================
 # 3. Directories
@@ -414,14 +440,14 @@ cat > "${DATA_DIR}/config.json" <<EOJSON
   "vpn_network": "${VPN_NETWORK}",
   "vpn_netmask": "${VPN_NETMASK}",
   "tun_device": "vpns",
-  "acme_enabled": false,
+  "acme_script": "/root/.acme.sh/acme.sh",
   "acme_domain": "",
   "acme_email": "",
-  "acme_challenge": "standalone",
-  "acme_webroot": "",
-  "acme_renew_days": 30,
-  "acme_staging": false,
-  "acme_skip_dns_check": false
+  "acme_challenge": "http",
+  "acme_dns_provider": "dns_cf",
+  "acme_dns_env": {},
+  "acme_auto_renew": true,
+  "acme_renew_days": 30
 }
 EOJSON
 info "Panel config created."
@@ -812,7 +838,7 @@ echo ""
 echo "  Next steps:"
 echo "    1. Open the panel URL in your browser"
 echo "    2. Go to RADIUS Settings, configure your RADIUS server"
-echo "    3. Go to Certificates, upload your TLS certificate"
+echo "    3. Go to Certificates: apply a free Let's Encrypt cert or upload one"
 echo "    4. Go to User Groups, create groups with policies"
 echo "    5. Start ocserv from the dashboard"
 echo ""
