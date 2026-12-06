@@ -16,17 +16,34 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .card{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:24px;margin-bottom:20px}
 .card h2{font-size:18px;margin-bottom:16px;color:#38bdf8}
 .btn{display:inline-block;padding:8px 20px;border:none;border-radius:6px;font-size:14px;cursor:pointer}
+.btn:disabled{opacity:.45;cursor:not-allowed}
 .btn-primary{background:#0ea5e9;color:#fff}
+.btn-secondary{background:#334155;color:#e2e8f0}
+.btn-danger{background:#dc2626;color:#fff}
 table{width:100%;border-collapse:collapse}
 table th,table td{padding:10px 12px;text-align:left;border-bottom:1px solid #334155;font-size:14px}
 table th{color:#94a3b8;font-weight:600}
 form label{display:block;margin-bottom:6px;font-size:14px;color:#94a3b8}
+input[type=text],input[type=password],input[type=number],input[type=email],select{width:100%;max-width:480px;padding:10px 12px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;font-size:14px;margin-bottom:14px}
 .file-upload{border:2px dashed #334155;border-radius:8px;padding:30px;text-align:center;margin-bottom:16px}
 .badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:12px}
 .badge-running{background:#14532d;color:#4ade80}
 .badge-stopped{background:#7f1d1d;color:#f87171}
-pre{background:#0f172a;padding:12px;border-radius:6px;color:#4ade80;overflow-x:auto;font-size:13px}
+.badge-ok{background:#14532d;color:#4ade80}
+.badge-warn{background:#713f12;color:#facc15}
+.badge-err{background:#7f1d1d;color:#f87171}
+.badge-le{background:#1e3a8a;color:#93c5fd}
+pre{background:#0f172a;padding:12px;border-radius:6px;color:#4ade80;overflow-x:auto;font-size:13px;white-space:pre-wrap;word-break:break-all}
 .alert{padding:12px 16px;border-radius:6px;margin-bottom:16px;background:#0c4a6e;border:1px solid #0ea5e9}
+.alert-ok{background:#052e16;border:1px solid #22c55e}
+.alert-err{background:#450a0a;border:1px solid #ef4444}
+.grid2{display:flex;gap:24px;flex-wrap:wrap}
+.grid2>div{flex:1;min-width:260px}
+fieldset.dns-creds{border:1px solid #334155;border-radius:8px;padding:16px 16px 4px;margin:0 0 14px}
+legend{color:#94a3b8;padding:0 8px;font-size:13px}
+.btns{display:flex;gap:12px;flex-wrap:wrap;margin-top:6px}
+code{background:#0f172a;padding:1px 6px;border-radius:4px;font-size:13px;color:#38bdf8}
+.hint{color:#94a3b8;font-size:13px}
 </style>
 </head>
 <body>
@@ -46,72 +63,131 @@ pre{background:#0f172a;padding:12px;border-radius:6px;color:#4ade80;overflow-x:a
 </div>
 <div class="main">
 <h2 style="margin-bottom:20px;color:#38bdf8;">证书管理</h2>
+
 <div class="card">
 <h2>当前证书状态</h2>
+{{if .Saved}}<div class="alert alert-ok">Let's Encrypt 设置已保存。</div>{{end}}
+{{if .Started}}<div class="alert">证书任务已启动，正在后台执行，请留意下方「任务状态」。</div>{{end}}
+{{if .ErrMsg}}<div class="alert alert-err">{{.ErrMsg}}</div>{{end}}
+{{if .Cert.Err}}
+<div class="alert alert-err">无法读取当前证书：{{.Cert.Err}}</div>
+{{else}}
 <table>
-<tr><th>服务器证书</th><td>{{.CertPath}}</td><td>{{if .CertExists}}<span class="badge badge-running">已存在</span><br><small style="color:#94a3b8;">{{.CertSize}} bytes, 更新于 {{.CertTime}}</small>{{else}}<span class="badge badge-stopped">缺失</span>{{end}}</td></tr>
-<tr><th>服务器密钥</th><td>{{.KeyPath}}</td><td>{{if .KeyExists}}<span class="badge badge-running">已存在</span><br><small style="color:#94a3b8;">{{.KeySize}} bytes, 更新于 {{.KeyTime}}</small>{{else}}<span class="badge badge-stopped">缺失</span>{{end}}</td></tr>
-<tr><th>有效期</th><td>{{if .CertValid}}{{.CertExpiry}}{{else}}无法解析证书{{end}}</td><td>{{if .CertValid}}<span class="badge {{if lt .CertDays 10}}badge-stopped{{else}}badge-running{{end}}">剩余 {{.CertDays}} 天</span>{{else}}-{{end}}</td></tr>
+<tr><th style="width:170px;">域名（CN）</th><td>{{if .Cert.CN}}{{.Cert.CN}}{{else}}-{{end}}{{if .Cert.IsLE}} <span class="badge badge-le">Let's Encrypt</span>{{end}}</td></tr>
+<tr><th>签发机构</th><td>{{if .Cert.Issuer}}{{.Cert.Issuer}}{{else}}-{{end}}</td></tr>
+<tr><th>备用域名（SAN）</th><td>{{if .Cert.SANs}}{{range $i, $s := .Cert.SANs}}{{if $i}}, {{end}}{{$s}}{{end}}{{else}}-{{end}}</td></tr>
+<tr><th>生效时间</th><td>{{.Cert.NotBeforeStr}}</td></tr>
+<tr><th>到期时间</th><td>{{.Cert.NotAfterStr}}</td></tr>
+<tr><th>剩余天数</th><td>{{if lt .Cert.DaysLeft 0}}<span class="badge badge-err">已过期 {{.Cert.DaysLeft}} 天</span>{{else if lt .Cert.DaysLeft 7}}<span class="badge badge-err">{{.Cert.DaysLeft}} 天</span>{{else if lt .Cert.DaysLeft 30}}<span class="badge badge-warn">{{.Cert.DaysLeft}} 天</span>{{else}}<span class="badge badge-ok">{{.Cert.DaysLeft}} 天</span>{{end}}</td></tr>
+<tr><th>服务器证书</th><td>{{.CertPath}} {{if .CertExists}}<span class="badge badge-running">已存在</span> <span class="hint">{{.CertSize}} bytes，更新于 {{.CertTime}}</span>{{else}}<span class="badge badge-stopped">缺失</span>{{end}}</td></tr>
+<tr><th>服务器密钥</th><td>{{.KeyPath}} {{if .KeyExists}}<span class="badge badge-running">已存在</span> <span class="hint">{{.KeySize}} bytes，更新于 {{.KeyTime}}</span>{{else}}<span class="badge badge-stopped">缺失</span>{{end}}</td></tr>
+{{if .AcmeIssued}}<tr><th>自动续期</th><td>{{if .AcmeAutoRenew}}<span class="badge badge-running">已启用</span>（剩余 ≤ {{.AcmeRenewDays}} 天时自动续期，面板每 12 小时检查一次）{{else}}<span class="badge badge-stopped">已关闭</span>{{end}}</td></tr>{{end}}
 </table>
+{{end}}
 </div>
+
 <div class="card">
-<h2>Let's Encrypt 自动证书</h2>
-{{if .AcmeMsg}}<div class="alert" style="background:#78350f;border-color:#f59e0b;color:#fde68a;">{{.AcmeMsg}}</div>{{end}}
+<h2>Let's Encrypt 自动申请</h2>
 <div class="alert">
-<p>输入域名后自动校验 DNS 解析，通过 Let's Encrypt HTTP-01 验证申请证书，写入 ocserv 使用的 <code>server-cert.pem</code> / <code>server-key.pem</code> 并重启 ocserv。到期前设定的天数自动续期（面板每 6 小时检查一次）。</p>
-<p style="margin-top:8px;">standalone 模式要求 VPS 的 <strong>80 端口空闲</strong>且域名 A 记录指向本机；如果 80 端口已被 nginx/宝塔占用，请用 webroot 模式并填写网站根目录。</p>
+<p>输入域名 → 检查解析 → 自动签发并安装到 <code>/etc/ocserv/server-cert.pem</code>，ocserv 自动加载。</p>
+<p style="margin-top:6px;">HTTP-01 需要 <b>80 端口空闲</b>（ocserv 占用 443 不影响）；DNS-01 需要填写 DNS 服务商 API。证书有效期 90 天，到期前 {{.AcmeRenewDays}} 天自动续期。</p>
 </div>
-<form action="/certs/acme" method="POST">
-<input type="hidden" name="action" value="save">
-<table>
-<tr><th style="width:180px;">域名</th><td><input name="domain" value="{{.AcmeCfg.AcmeDomain}}" placeholder="vpn.example.com" style="width:280px;padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;"></td></tr>
-<tr><th>通知邮箱</th><td><input name="email" value="{{.AcmeCfg.AcmeEmail}}" placeholder="admin@example.com" style="width:280px;padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;"></td></tr>
-<tr><th>验证方式</th><td>
-<select name="challenge" style="padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;">
-<option value="standalone" {{if ne .AcmeCfg.AcmeChallenge "webroot"}}selected{{end}}>standalone（临时占用 80 端口）</option>
-<option value="webroot" {{if eq .AcmeCfg.AcmeChallenge "webroot"}}selected{{end}}>webroot（复用现有网站的 80 端口）</option>
+{{if not .AcmeScriptOK}}
+<div class="alert alert-err">未检测到 acme.sh（<code>{{.AcmeScript}}</code>），请重新运行 install.sh 完成安装后再使用本功能。</div>
+{{end}}
+{{if .Check}}
+<div class="alert {{if .Check.Match}}alert-ok{{else}}alert-err{{end}}">
+{{if .Check.Err}}解析检查：{{.Check.Err}}
+{{else}}域名 <b>{{.Check.Domain}}</b> 解析到：{{if .Check.Resolved}}{{.Check.Resolved}}{{else}}（无 A/AAAA 记录）{{end}}；本机公网 IP：{{if .Check.ServerIP}}{{.Check.ServerIP}}{{else}}（获取失败）{{end}}。
+{{if .Check.Match}}✔ 解析一致，可以申请证书。{{else}}✘ 解析与服务器 IP 不一致：请先修改 DNS 记录并等待生效；如使用 CDN，请先关闭代理（仅 DNS 模式可开着代理）。{{end}}
+{{end}}
+</div>
+{{end}}
+<form action="/certs/acme/save" method="POST" id="acmeform">
+<label>域名（如 vpn.example.com）</label>
+<input type="text" name="domain" value="{{.AcmeDomain}}" placeholder="vpn.example.com" autocomplete="off">
+<div class="grid2">
+<div>
+<label>联系邮箱（可选，用于到期提醒）</label>
+<input type="email" name="email" value="{{.AcmeEmail}}" placeholder="admin@example.com">
+</div>
+<div>
+<label>验证方式</label>
+<select name="challenge" id="challenge" onchange="toggleChallenge()">
+<option value="http" {{if eq .AcmeChallenge "http"}}selected{{end}}>HTTP-01（80 端口，推荐）</option>
+<option value="dns" {{if eq .AcmeChallenge "dns"}}selected{{end}}>DNS-01（API 验证，无需端口）</option>
 </select>
-</td></tr>
-<tr><th>网站根目录</th><td><input name="webroot" value="{{.AcmeCfg.AcmeWebroot}}" placeholder="/www/wwwroot/vpn.example.com" style="width:280px;padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;"> <small style="color:#94a3b8;">仅 webroot 模式需要</small></td></tr>
-<tr><th>提前续期天数</th><td><input name="renew_days" type="number" min="1" max="90" value="{{if .AcmeCfg.AcmeRenewDays}}{{.AcmeCfg.AcmeRenewDays}}{{else}}30{{end}}" style="width:80px;padding:8px;background:#0f172a;border:1px solid #334155;color:#e2e8f0;border-radius:4px;"> <small style="color:#94a3b8;">建议 30 天；填 3 即到期前 3 天续期</small></td></tr>
-<tr><th>自动续期</th><td><label style="display:inline;"><input type="checkbox" name="enabled" value="1" {{if .AcmeCfg.AcmeEnabled}}checked{{end}}> 开启后台自动续期</label></td></tr>
-<tr><th>测试环境</th><td><label style="display:inline;"><input type="checkbox" name="staging" value="1" {{if .AcmeCfg.AcmeStaging}}checked{{end}}> Let's Encrypt Staging（测试证书，不受正式环境频率限制）</label></td></tr>
-<tr><th>跳过解析校验</th><td><label style="display:inline;"><input type="checkbox" name="skip_dns_check" value="1" {{if .AcmeCfg.AcmeSkipDNSChk}}checked{{end}}> 域名在 NAT/代理后面时勾选（仅跳过本地校验，Let's Encrypt 仍会验证）</label></td></tr>
-</table>
-<div style="margin-top:16px;">
-<button type="submit" class="btn btn-primary">保存设置</button>
-<button type="button" class="btn btn-primary" onclick="document.getElementById('issue-form').submit();" style="margin-left:8px;">立即申请 / 续期</button>
 </div>
+</div>
+<div id="dnsbox">
+<label>DNS 服务商</label>
+<select name="provider" id="provider" onchange="toggleChallenge()">
+{{range .Providers}}<option value="{{.ID}}" {{if eq $.AcmeProvider .ID}}selected{{end}}>{{.Name}}</option>{{end}}
+</select>
+{{range .Providers}}
+<fieldset class="dns-creds" data-provider="{{.ID}}">
+<legend>{{.Name}} API 凭据</legend>
+{{range .Fields}}
+<div>
+<label>{{.Label}}</label>
+<input type="text" name="env_{{.Env}}" value="{{.Value}}" autocomplete="off">
+</div>
+{{end}}
+</fieldset>
+{{end}}
+</div>
+<div class="grid2">
+<div>
+<label>到期前多少天自动续期（1-60）</label>
+<input type="number" name="renew_days" min="1" max="60" value="{{.AcmeRenewDays}}">
+</div>
+<div>
+<label style="display:flex;align-items:center;gap:8px;color:#e2e8f0;margin-top:34px;">
+<input type="checkbox" name="auto_renew" style="width:auto;margin:0;" {{if .AcmeAutoRenew}}checked{{end}}> 启用自动续期（建议开启）
+</label>
+</div>
+</div>
+<div class="btns">
+<button type="submit" class="btn btn-secondary">保存设置</button>
+<button type="submit" class="btn btn-primary" formaction="/certs/acme/check">检查域名解析</button>
+<button type="submit" class="btn btn-primary" formaction="/certs/acme/issue" {{if not .AcmeScriptOK}}disabled{{end}}>立即申请证书</button>
+<button type="submit" class="btn btn-danger" formaction="/certs/acme/renew" onclick="return confirm('强制续期会重新向 Let\'s Encrypt 申请证书，频繁操作可能触发速率限制，确定继续？')" {{if not .AcmeScriptOK}}disabled{{end}}>立即续期</button>
+</div>
+<p class="hint" style="margin-top:10px;">提示：申请前请先点「检查域名解析」确认域名指向本机。刚部署首次签发如反复失败，请检查 80 端口是否被其他服务（如 Nginx）占用。</p>
 </form>
-<form id="issue-form" action="/certs/acme" method="POST" style="display:none;">
-<input type="hidden" name="action" value="issue">
-</form>
-<div style="margin-top:16px;">
-<div id="acme-status" style="font-size:13px;color:#94a3b8;line-height:1.8;">
-运行中: {{if .Acme.Running}}是{{else}}否{{end}} |
-上次运行: {{.Acme.LastRun}} |
-结果: {{.Acme.LastResult}}{{if .Acme.LastError}} <span style="color:#f87171;">错误: {{.Acme.LastError}}</span>{{end}}
-{{if .Acme.DNSInfo}}<br>{{.Acme.DNSInfo}}{{end}}
 </div>
+
+<div class="card" id="taskcard" data-running="{{if .Task.Running}}1{{else}}0{{end}}">
+<h2>任务状态</h2>
+{{if .Task.Running}}
+<p id="taskline">正在执行：{{.Task.Action}}（开始于 {{.Task.Started}}）…</p>
+<pre id="taskout">等待 acme.sh 返回结果（申请一般需要 10~60 秒，任务完成后页面会自动刷新）…</pre>
+{{else if .Task.Action}}
+<p style="margin-bottom:10px;">{{if .Task.Success}}<span class="badge badge-running">成功</span>{{else}}<span class="badge badge-stopped">失败</span>{{end}} 最近任务：{{.Task.Action}}{{if .Task.Finished}}（{{.Task.Finished}}）{{end}}</p>
+<pre>{{.Task.Output}}</pre>
+{{else}}
+<p class="hint">暂无任务记录。</p>
+{{end}}
 </div>
-</div>
+
 <div class="card">
 <h2>上传证书</h2>
 <div class="alert">
-<p>上传 TLS 证书和私钥。支持 .pem .crt .cer .key 格式（都是 PEM 编码）。</p>
-<p style="margin-top:8px;">上传后立即替换当前证书并重载 ocserv。</p>
+<p>上传 TLS 证书和私钥。支持 .pem .crt .cer .key 格式（都是 PEM 编码）。上传后立即替换当前证书并重启 ocserv。</p>
+<p style="margin-top:8px;color:#facc15;">注意：手动上传证书会暂停 ACME 自动续期；如需恢复，请重新点击「立即申请证书」。</p>
 </div>
 <form action="/certs/upload" method="POST" enctype="multipart/form-data">
-<label>服务器证书（.pem / .crt / .cer）</label>
+<label>服务器证书（.pem / .crt / .cer，需包含完整证书链）</label>
 <div class="file-upload"><input type="file" name="cert" accept=".pem,.crt,.cer" required></div>
 <label>服务器私钥（.pem / .key）</label>
 <div class="file-upload"><input type="file" name="key" accept=".pem,.key" required></div>
 <button type="submit" class="btn btn-primary">上传并应用</button>
 </form>
 </div>
+
 <div class="card">
 <h2>生成自签证书</h2>
-<p style="margin-bottom:16px;color:#94a3b8;">如果没有证书，可以通过 SSH 执行以下命令生成：</p>
+<p style="margin-bottom:16px;color:#94a3b8;">如果没有证书，也可以通过 SSH 执行以下命令生成自签证书：</p>
 <pre>certtool --generate-privkey --outfile /etc/ocserv/server-key.pem
 cat &gt; /tmp/cert.tmpl &lt;&lt;EOF
 organization = ocserv
@@ -127,5 +203,33 @@ certtool --generate-self-signed \
 chmod 600 /etc/ocserv/server-key.pem</pre>
 </div>
 </div>
+<script>
+function toggleChallenge() {
+    var mode = document.getElementById('challenge').value;
+    var provider = document.getElementById('provider').value;
+    document.getElementById('dnsbox').style.display = mode === 'dns' ? 'block' : 'none';
+    var sets = document.querySelectorAll('.dns-creds');
+    for (var i = 0; i < sets.length; i++) {
+        sets[i].style.display = (mode === 'dns' && sets[i].getAttribute('data-provider') === provider) ? 'block' : 'none';
+    }
+}
+function pollTask() {
+    fetch('/certs/acme/status', {credentials: 'same-origin'}).then(function (r) {
+        return r.json();
+    }).then(function (s) {
+        if (s.running) {
+            var line = document.getElementById('taskline');
+            if (line && s.action) { line.textContent = '正在执行：' + s.action + '…'; }
+            setTimeout(pollTask, 2000);
+        } else {
+            location.href = '/certs';
+        }
+    }).catch(function () {
+        setTimeout(pollTask, 3000);
+    });
+}
+toggleChallenge();
+if (document.getElementById('taskcard').getAttribute('data-running') === '1') { pollTask(); }
+</script>
 </body>
 </html>
